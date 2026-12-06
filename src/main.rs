@@ -1,0 +1,15 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod engine;
+mod prefs;
+mod scripts;
+mod shield;
+mod state;
+mod store;
+mod ui;
+
+fn main() {
+    let initial_url = std::env::args().nth(1);
+    app::run(initial_url);
+}
