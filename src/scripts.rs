@@ -948,3 +948,59 @@ mod tests {
         assert!(js.contains("office-dusk"));
     }
 }
+
+/// Adds an "Add to Sift" button on Chrome Web Store item pages. The store's own
+/// "Add to Chrome" button is disabled for non-Chrome browsers, which made installing from the
+/// store tab a dead end. The button posts `storeInstall`; the app re-checks the tab's host.
+pub fn store_install_button_script(tab_id: &str) -> String {
+    let tab_lit = serde_json::to_string(tab_id).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function() {{
+  if (location.hostname !== 'chromewebstore.google.com' || window.__siftStoreBtn) return;
+  window.__siftStoreBtn = true;
+  const TAB_ID = {tab_lit};
+  const ID_RE = /\/detail\/(?:[^\/]+\/)?([a-p]{{32}})(?:[\/?#]|$)/;
+  let btn = null;
+  function currentId() {{
+    const m = location.pathname.match(ID_RE);
+    return m ? m[1] : null;
+  }}
+  function ensure() {{
+    const id = currentId();
+    if (!id) {{ if (btn) btn.style.display = 'none'; return; }}
+    if (!document.body) return;
+    if (!btn) {{
+      btn = document.createElement('button');
+      btn.textContent = 'Add to Sift';
+      btn.setAttribute('style', [
+        'position:fixed', 'right:20px', 'bottom:20px', 'z-index:2147483647',
+        'padding:10px 18px', 'border:none', 'border-radius:999px',
+        'background:#1a73e8', 'color:#fff', 'font:600 14px system-ui,sans-serif',
+        'box-shadow:0 4px 14px rgba(0,0,0,.25)', 'cursor:pointer'
+      ].join(';'));
+      btn.addEventListener('click', function() {{
+        const cur = currentId();
+        if (!cur) return;
+        btn.textContent = 'Installing…';
+        btn.disabled = true;
+        try {{
+          window.chrome.webview.postMessage(JSON.stringify({{
+            tabId: TAB_ID, type: 'storeInstall', url: location.origin + location.pathname
+          }}));
+        }} catch (e) {{}}
+        setTimeout(function() {{ btn.textContent = 'Add to Sift'; btn.disabled = false; }}, 4000);
+      }});
+      document.body.appendChild(btn);
+    }}
+    btn.style.display = '';
+  }}
+  // The store is a SPA: follow client-side navigations.
+  let last = '';
+  setInterval(function() {{
+    if (location.href !== last) {{ last = location.href; ensure(); }}
+    else if (btn && !btn.isConnected && document.body) {{ document.body.appendChild(btn); }}
+  }}, 700);
+  document.addEventListener('DOMContentLoaded', ensure);
+}})();"#
+    )
+}

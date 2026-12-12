@@ -470,6 +470,10 @@ pub struct ExtensionItem {
     pub enabled: bool,
     pub allow_private: bool,
     pub pinned: bool,
+    /// Last WebView2 registration error, shown in Settings › Extensions.
+    pub last_error: Option<String>,
+    /// WebView2 profile names where `dir_path` (this exact version) is registered.
+    pub loaded_profiles: Vec<String>,
 }
 
 impl Default for ExtensionItem {
@@ -485,6 +489,8 @@ impl Default for ExtensionItem {
             enabled: true,
             allow_private: false,
             pinned: true,
+            last_error: None,
+            loaded_profiles: Vec::new(),
         }
     }
 }
