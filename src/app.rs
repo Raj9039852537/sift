@@ -44,6 +44,16 @@ use crate::store;
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What to do with a URL typed or opened before it reaches a WebView.
+enum UrlRoute {
+    /// Already handled (e.g. opened Sift's own Extensions page).
+    Handled,
+    /// Navigate to this URL instead.
+    Rewrite(String),
+    /// Load as given.
+    Pass,
+}
+
 enum PendingPreview {
     OverlayBackdrop,
     PageContextMenu,
@@ -81,6 +91,15 @@ struct App {
     ext_sync_dirty: HashSet<String>,
     /// Item IDs whose next successful registration should toast "Installed ...".
     ext_announce: HashSet<String>,
+    /// Toolbar metadata (icon, popup, options page) per extension; rebuilt when extensions change.
+    ext_ui: Vec<Value>,
+    /// Extension flyout (menu or popup) child webview, shown under the toolbar button.
+    ext_flyout_wv: Option<WebView>,
+    /// `"menu"`, or the item id of the extension whose popup the flyout shows.
+    ext_flyout_kind: Option<String>,
+    /// Toolbar button rect (x, y, w, h) in logical px that the flyout hangs from.
+    ext_flyout_anchor: (f64, f64, f64, f64),
+    ext_flyout_size: (f64, f64),
 
     closed_tabs: Vec<ClosedTab>,
     recent_tab_ids: Vec<String>,
@@ -519,6 +538,15 @@ impl App {
                 bring_webview_to_front(pwv);
             }
         }
+
+        if let Some(fwv) = &self.ext_flyout_wv {
+            let show = self.overlay_mode.is_none() && !self.page_ctx_open && !self.morph_omni_open;
+            let _ = fwv.set_bounds(self.ext_flyout_rect());
+            let _ = fwv.set_visible(show);
+            if show {
+                bring_webview_to_front(fwv);
+            }
+        }
     }
 
     fn ensure_tab_webview(&mut self, tab_id: &str) {
@@ -802,6 +830,7 @@ impl App {
 
     /// Re-reconciles every live profile now; profiles without live tabs sync when they next open one.
     fn resync_all_extensions(&mut self) {
+        self.rebuild_ext_ui();
         self.ext_synced_profiles.clear();
         for p in self.live_extension_profiles() {
             self.sync_extensions_for_profile(&p);
@@ -897,8 +926,244 @@ impl App {
         item_id
     }
 
+    /// Rebuilds the toolbar/flyout metadata (icon, popup, options page) from each manifest.
+    fn rebuild_ext_ui(&mut self) {
+        self.ext_ui = self
+            .extensions
+            .iter()
+            .map(|e| {
+                let dir = Path::new(&e.dir_path);
+                let info = crate::crx::read_action_info(dir);
+                let icon = info
+                    .icon
+                    .as_deref()
+                    .and_then(|r| crate::crx::icon_data_url(dir, r))
+                    .filter(|u| u.len() <= 100_000);
+                json!({
+                    "id": e.id,
+                    "nativeId": e.native_id,
+                    "name": e.name,
+                    "enabled": e.enabled,
+                    "icon": icon,
+                    "popup": info.popup,
+                    "options": info.options,
+                    "title": info.title,
+                })
+            })
+            .collect();
+    }
+
+    /// Handles `chrome://extensions`-style URLs and `chrome-extension://` URLs before they reach
+    /// a WebView: the former open Sift's Extensions settings, the latter get their ID mapped to the
+    /// ID WebView2 assigned (IDs copied from another browser differ for imported folders).
+    fn route_special_url(&mut self, url: &str) -> UrlRoute {
+        if let Some(focus) = crate::crx::parse_extensions_page_url(url) {
+            self.open_extensions_page(focus.as_deref());
+            return UrlRoute::Handled;
+        }
+        if let Some(id) = crate::crx::parse_extension_url_id(url) {
+            if self.extensions.iter().any(|e| e.enabled && e.native_id == id) {
+                return UrlRoute::Pass;
+            }
+            if let Some(e) = self
+                .extensions
+                .iter()
+                .find(|e| e.enabled && !e.native_id.is_empty() && e.id == id)
+            {
+                return UrlRoute::Rewrite(crate::crx::replace_extension_url_id(url, &e.native_id));
+            }
+            self.show_toast(&format!(
+                "No enabled extension with ID {id} - see Settings > Extensions for the IDs Sift uses"
+            ));
+            self.open_extensions_page(None);
+            return UrlRoute::Handled;
+        }
+        UrlRoute::Pass
+    }
+
+    /// Opens Settings > Extensions, scrolled to and highlighting `focus_id` when given.
+    fn open_extensions_page(&mut self, focus_id: Option<&str>) {
+        let lit = serde_json::to_string(focus_id.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.chrome_wv.evaluate_script(&format!(
+            "window.__focusExtension && window.__focusExtension({lit});"
+        ));
+        self.open_settings_section("extensions");
+    }
+
+    /// WebView2 profile the flyout must run in so it sees the extensions loaded for the active tab.
+    fn ext_profile_name(&self) -> String {
+        self.active_tab()
+            .and_then(|t| self.tab_profile_name(t))
+            .unwrap_or_else(|| {
+                self.profile_by_id(&self.session.active_profile_id)
+                    .webview_profile_name()
+            })
+    }
+
+    fn ext_flyout_rect(&self) -> Rect {
+        let scale = self.main_window.scale_factor();
+        let win = self.main_window.inner_size().to_logical::<f64>(scale);
+        let (ax, ay, aw, ah) = self.ext_flyout_anchor;
+        let (w0, h0) = self.ext_flyout_size;
+        let w = w0.min((win.width - 16.0).max(200.0));
+        let y = (ay + ah + 6.0).min((win.height - 140.0).max(0.0));
+        let h = h0.min((win.height - y - 8.0).max(120.0));
+        // Hang from the button's right edge when it sits in the right half of the window.
+        let x = if ax + aw * 0.5 > win.width * 0.5 { ax + aw - w } else { ax };
+        let x = x.clamp(8.0, (win.width - w - 8.0).max(8.0));
+        Self::make_rect(x, y, w, h)
+    }
+
+    fn ext_menu_html(&self) -> String {
+        let data = serde_json::to_string(&self.ext_ui)
+            .unwrap_or_else(|_| "[]".into())
+            .replace("</", "<\\/")
+            .replace("<!--", "<\\!--");
+        ui::EXT_MENU_HTML.replace("__EXT_DATA__", &data)
+    }
+
+    /// Opens the flyout: the extension list (`popup == None`) or one extension's popup page
+    /// (`popup == Some((item_id, url))`).
+    fn open_ext_flyout(&mut self, anchor: (f64, f64, f64, f64), popup: Option<(String, String)>) {
+        self.ext_flyout_wv = None;
+        self.ext_flyout_anchor = anchor;
+        let proxy_nw = self.proxy.clone();
+        let sid = self.active_space_id();
+        let mut builder = WebViewBuilder::new()
+            .with_environment(self.env.clone())
+            .with_theme(self.wry_theme())
+            .with_default_context_menus(false)
+            .with_browser_accelerator_keys(false)
+            .with_new_window_req_handler(move |u, _| {
+                // e.g. a popup's "settings" button calling chrome.runtime.openOptionsPage()
+                let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
+                    url: u,
+                    space_id: sid.clone(),
+                    background: false,
+                });
+                NewWindowResponse::Deny
+            });
+        match &popup {
+            Some((item_id, url)) => {
+                self.ext_flyout_size = (400.0, 580.0);
+                self.ext_flyout_kind = Some(item_id.clone());
+                builder = builder
+                    .with_profile_name(self.ext_profile_name())
+                    .with_url(url.as_str());
+            }
+            None => {
+                let rows = self.ext_ui.len() as f64;
+                self.ext_flyout_size = (320.0, (96.0 + 46.0 * rows).clamp(150.0, 460.0));
+                self.ext_flyout_kind = Some("menu".into());
+                let proxy_ipc = self.proxy.clone();
+                builder = builder.with_html(self.ext_menu_html()).with_ipc_handler(move |req| {
+                    let _ = proxy_ipc.send_event(EngineEvent::ExtFlyoutIpc {
+                        raw: req.body().clone(),
+                    });
+                });
+            }
+        }
+        match builder
+            .with_bounds(self.ext_flyout_rect())
+            .build_as_child(&self.main_window)
+        {
+            Ok(wv) => {
+                attach_accelerator_hook(&wv, self.proxy.clone());
+                let _ = wv.focus();
+                self.ext_flyout_wv = Some(wv);
+            }
+            Err(e) => {
+                self.ext_flyout_kind = None;
+                self.show_toast(&format!("Could not open the extension panel: {e}"));
+            }
+        }
+        self.layout_webviews();
+        self.push_chrome_state();
+    }
+
+    fn close_ext_flyout(&mut self) {
+        let had_wv = self.ext_flyout_wv.take().is_some();
+        let had_kind = self.ext_flyout_kind.take().is_some();
+        if had_wv || had_kind {
+            self.push_chrome_state();
+            if let Some(aid) = self.active_tab_id() {
+                if let Some(wv) = self.tab_wvs.get(&aid) {
+                    let _ = wv.focus();
+                }
+            }
+        }
+    }
+
+    /// Native ID and manifest pages of an enabled extension that WebView2 has loaded.
+    fn ext_targets(&self, item_id: &str) -> Option<(String, crate::crx::ExtActionInfo)> {
+        let e = self.extensions.iter().find(|e| e.id == item_id)?;
+        if !e.enabled || e.native_id.is_empty() {
+            return None;
+        }
+        Some((
+            e.native_id.clone(),
+            crate::crx::read_action_info(Path::new(&e.dir_path)),
+        ))
+    }
+
+    fn open_ext_popup(&mut self, item_id: &str) {
+        let Some((native_id, info)) = self.ext_targets(item_id) else {
+            self.show_toast("That extension isn't active yet - open a web page first");
+            return;
+        };
+        match info.popup {
+            Some(page) => {
+                let url = crate::crx::extension_page_url(&native_id, &page);
+                self.open_ext_flyout(self.ext_flyout_anchor, Some((item_id.to_string(), url)));
+            }
+            None => self.open_ext_page_in_tab(item_id, false),
+        }
+    }
+
+    /// Opens an extension's options page (`options == true`) or popup page in a normal tab.
+    fn open_ext_page_in_tab(&mut self, item_id: &str, options: bool) {
+        let Some((native_id, info)) = self.ext_targets(item_id) else {
+            self.show_toast("That extension isn't active yet - open a web page first");
+            return;
+        };
+        let page = if options { info.options } else { info.popup };
+        match page {
+            Some(page) => {
+                let url = crate::crx::extension_page_url(&native_id, &page);
+                self.open_new_tab(&url, None, false, true);
+            }
+            None => self.show_toast(if options {
+                "This extension has no options page"
+            } else {
+                "This extension has no popup"
+            }),
+        }
+    }
+
+    fn handle_ext_flyout_ipc(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let id = msg
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        match msg.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+            "popup" => self.open_ext_popup(&id),
+            "options" => self.open_ext_page_in_tab(&id, true),
+            "manage" => {
+                self.close_ext_flyout();
+                self.open_extensions_page(None);
+            }
+            "close" => self.close_ext_flyout(),
+            _ => {}
+        }
+    }
+
     /// After adding extensions: sync live profiles, or say when they will activate.
     fn activate_new_extensions(&mut self, name_for_toast: &str) {
+        self.rebuild_ext_ui();
         if self.has_live_extension_profile() {
             self.resync_all_extensions();
         } else {
@@ -1029,6 +1294,16 @@ impl App {
     }
 
     fn navigate_tab(&mut self, tab_id: &str, raw_url: &str) {
+        let routed: String;
+        let raw_url = match self.route_special_url(raw_url) {
+            UrlRoute::Handled => return,
+            UrlRoute::Rewrite(u) => {
+                routed = u;
+                routed.as_str()
+            }
+            UrlRoute::Pass => raw_url,
+        };
+        self.close_ext_flyout();
         let cleaned = if raw_url.starts_with("sift://") {
             raw_url.to_string()
         } else if self.prefs.removes_click_ids {
@@ -1080,6 +1355,16 @@ impl App {
         private: bool,
         select: bool,
     ) -> String {
+        let routed: String;
+        let url = match self.route_special_url(url) {
+            UrlRoute::Handled => return self.active_tab_id().unwrap_or_default(),
+            UrlRoute::Rewrite(u) => {
+                routed = u;
+                routed.as_str()
+            }
+            UrlRoute::Pass => url,
+        };
+        self.close_ext_flyout();
         let sid = space_id
             .map(ToString::to_string)
             .unwrap_or_else(|| self.active_space_id());
@@ -1133,6 +1418,7 @@ impl App {
     }
 
     fn select_tab(&mut self, tab_id: &str) {
+        self.close_ext_flyout();
         if let Some(prev_aid) = self.active_tab_id() {
             if prev_aid != tab_id {
                 let prev_playing = self
@@ -1367,6 +1653,7 @@ impl App {
         force_new_tab: bool,
         target_tab_id: Option<String>,
     ) {
+        self.close_ext_flyout();
         self.page_ctx_open = false;
         self.overlay_mode = Some(mode.to_string());
         self.overlay_initial_text = initial_text.to_string();
@@ -1476,6 +1763,8 @@ impl App {
             "morphOmniForceNewTab": self.overlay_force_new_tab,
             "morphOmniInitialText": self.overlay_initial_text,
             "internal": internal,
+            "extUi": self.ext_ui,
+            "extMenuOpen": self.ext_flyout_kind.as_deref() == Some("menu"),
         });
         let _ = self
             .chrome_wv
@@ -1690,6 +1979,10 @@ impl App {
     }
 
     fn handle_escape(&mut self) {
+        if self.ext_flyout_wv.is_some() {
+            self.close_ext_flyout();
+            return;
+        }
         if self.page_ctx_open {
             self.page_ctx_open = false;
             let _ = self.chrome_wv.evaluate_script("window.hideCtx && window.hideCtx();");
@@ -3370,6 +3663,20 @@ impl App {
                         Err(e) => self.show_toast(&e),
                     }
                 }
+            }
+            "toggleExtMenu" => {
+                let f = |k: &str| msg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let anchor = (f("x"), f("y"), f("w"), f("h"));
+                if self.ext_flyout_kind.is_some() {
+                    self.close_ext_flyout();
+                } else {
+                    self.open_ext_flyout(anchor, None);
+                }
+            }
+            "openExtPage" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let options = msg.get("kind").and_then(|v| v.as_str()) == Some("options");
+                self.open_ext_page_in_tab(&id, options);
             }
             "toggleExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -5470,6 +5777,11 @@ pub fn run(initial_url: Option<String>) {
         ext_sync_inflight: HashSet::new(),
         ext_sync_dirty: HashSet::new(),
         ext_announce: HashSet::new(),
+        ext_ui: Vec::new(),
+        ext_flyout_wv: None,
+        ext_flyout_kind: None,
+        ext_flyout_anchor: (0.0, 0.0, 0.0, 0.0),
+        ext_flyout_size: (0.0, 0.0),
         closed_tabs: Vec::new(),
         recent_tab_ids: Vec::new(),
         overlay_mode: None,
@@ -5517,6 +5829,7 @@ pub fn run(initial_url: Option<String>) {
         record_timestamps: Vec::new(),
     };
 
+    app.rebuild_ext_ui();
     app.layout_webviews();
 
     event_loop.run(move |event, _, control_flow| {
@@ -5542,6 +5855,7 @@ pub fn run(initial_url: Option<String>) {
                         app.handle_ui_action(val);
                     }
                 }
+                EngineEvent::ExtFlyoutIpc { raw } => app.handle_ext_flyout_ipc(&raw),
                 EngineEvent::PageMessage { raw } => app.handle_page_message(&raw),
                 EngineEvent::Accelerator { vk, ctrl, shift, alt } => {
                     app.handle_vk_accelerator(vk, ctrl, shift, alt);
@@ -5920,7 +6234,9 @@ pub fn run(initial_url: Option<String>) {
                                 }
                             }
                         }
+                        app.rebuild_ext_ui();
                         app.push_overlay_state();
+                        app.push_chrome_state();
                         app.save_all();
                     }
                 }
