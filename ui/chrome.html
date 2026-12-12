@@ -4445,11 +4445,12 @@ function renderSettingsHtml(data, inTab) {
                       </div>
                     </div>
                     ${ext.description ? `<div class="s-row-detail">${esc(ext.description)}</div>` : ''}
-                    <div style="display:flex;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
-                      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-                        <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:'${esc(ext.id)}',allow:this.checked})"> Allow in private tabs
-                      </label>
-                    </div>
+                    ${ext.last_error ? `
+                    <div style="display:flex;align-items:center;gap:10px;margin-top:6px;font-size:11.5px;color:#e5484d">
+                      <span>Couldn't load: ${esc(ext.last_error)}</span>
+                      <button class="pill-btn" onclick="post({action:'retryExtension',id:'${esc(ext.id)}'})">Retry</button>
+                    </div>` : (ext.enabled && !ext.native_id ? `
+                    <div style="margin-top:6px;font-size:11.5px;color:var(--muted)">Activates when you open a web page</div>` : '')}
                   </div>
                 </div>`).join('') : `
                 <div class="s-row"><div class="s-row-main">

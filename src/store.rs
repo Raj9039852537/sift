@@ -369,12 +369,25 @@ pub fn import_browser_source(
                     if ext_id == "Temp" {
                         continue;
                     }
-                    if let Ok(vers) = fs::read_dir(&ext_id_dir) {
-                        if let Some(ver_dir) = vers.flatten().map(|e| e.path()).find(|p| p.join("manifest.json").exists()) {
-                            let dest = ext_dest_root.join(&ext_id);
-                            if copy_dir_recursive(&ver_dir, &dest).is_ok() {
-                                ext_dirs.push(dest);
-                            }
+                    // Chrome keeps `<id>/<version>_0`; pick the newest folder that has a manifest.
+                    let ver_dir = fs::read_dir(&ext_id_dir).ok().and_then(|vers| {
+                        vers.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.join("manifest.json").exists())
+                            .max_by_key(|p| {
+                                fs::metadata(p)
+                                    .and_then(|m| m.modified())
+                                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                            })
+                    });
+                    if let Some(ver_dir) = ver_dir {
+                        let dest = ext_dest_root.join(&ext_id);
+                        // Replace any stale copy so files from an older version don't linger.
+                        let _ = fs::remove_dir_all(&dest);
+                        if crate::crx::copy_dir_recursive(&ver_dir, &dest).is_ok() {
+                            // Chromium's unpacked loader rejects the Web Store `_metadata` folder.
+                            let _ = crate::crx::sanitize_unpacked_dir(&dest);
+                            ext_dirs.push(dest);
                         }
                     }
                 }
@@ -384,19 +397,29 @@ pub fn import_browser_source(
     (bookmarks, ext_dirs)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let out = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &out)?;
-        } else {
-            fs::copy(entry.path(), out)?;
+/// Deletes folders under `root` (Sift's managed extensions dir) that no installed extension uses.
+/// Runs at startup, before any WebView2 has the files open.
+pub fn cleanup_orphan_extension_dirs(root: &Path, in_use: &[PathBuf]) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let top = e.path();
+        if !top.is_dir() || in_use.iter().any(|u| u == &top) {
+            continue;
+        }
+        if !in_use.iter().any(|u| u.starts_with(&top)) {
+            let _ = fs::remove_dir_all(&top);
+            continue;
+        }
+        // Store installs live at `<id>/<version>`: drop old versions / stale staging dirs.
+        if let Ok(sub) = fs::read_dir(&top) {
+            for s in sub.flatten() {
+                let sp = s.path();
+                if sp.is_dir() && !in_use.iter().any(|u| u.starts_with(&sp)) {
+                    let _ = fs::remove_dir_all(&sp);
+                }
+            }
         }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
