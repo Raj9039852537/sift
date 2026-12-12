@@ -4473,6 +4473,11 @@ function renderSettingsHtml(data, inTab) {
                     <div style="margin-top:6px;font-size:11.5px;color:var(--muted)">Activates when you open a web page</div>` : '')}
                     ${ext.native_id ? `
                     <div class="s-row-detail" style="font-family:ui-monospace,Consolas,monospace;font-size:11px;user-select:text">ID: ${esc(ext.native_id)}</div>` : ''}
+                    <div style="display:flex;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                        <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:'${esc(ext.id)}',allow:this.checked})"> Allow in private tabs
+                      </label>
+                    </div>
                     ${ext.enabled && ext.native_id && (ui.popup || ui.options) ? `
                     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
                       ${ui.popup ? `<button class="pill-btn" onclick="post({action:'openExtPage',id:'${esc(ext.id)}',kind:'popup'})">Open popup page</button>` : ''}
@@ -4690,6 +4695,10 @@ window.__showPageContextMenu = (info, snapUrl) => {
     <button class="ctx-item" data-page-act="toggleReader"><span>${readerMode ? 'Exit Reading Mode' : 'Reading Mode'}</span><span class="ctx-key">Ctrl+Shift+R</span></button>
     <button class="ctx-item" data-page-act="hidePicker"><span>Hide Elements on Page…</span><span class="ctx-key">Ctrl+Shift+H</span></button>
     <button class="ctx-item" data-page-act="siteStyle"><span>Customize Page Look…</span></button>`;
+  if (STATE && STATE.extUi && STATE.extUi.length) {
+    html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="hideCtx();setTimeout(()=>post({action:'toggleExtMenu',x:${Math.round(x)},y:${Math.round(y)},w:0,h:0}),80)"><span>Extensions</span></button>`;
+  }
 
   openContextMenuAt(x, y, html, info);
 };
