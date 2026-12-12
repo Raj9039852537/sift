@@ -35,8 +35,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -108,6 +109,18 @@ pub enum EngineEvent {
         description: String,
         dir_path: String,
         store_url: Option<String>,
+        error: Option<String>,
+    },
+    /// Result of `AddBrowserExtension` for one Sift extension item in one WebView2 profile.
+    ExtensionRegistered {
+        item_id: String,
+        profile_key: String,
+        native_id: String,
+        error: Option<String>,
+    },
+    /// A profile sync pass (list + every add/enable/remove it issued) has finished.
+    ExtensionSyncDone {
+        profile_key: String,
         error: Option<String>,
     },
     GlobalHotkeyPressed,
@@ -1022,8 +1035,21 @@ pub fn fetch_http_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, Stri
 
         let ok = WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_ok();
-        let mut body = Vec::new();
+        // WinHTTP follows redirects itself; this is the final response's status.
+        let mut status: u32 = 0;
         if ok {
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut _),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+        }
+        let mut body = Vec::new();
+        if ok && (200..300).contains(&status) {
             loop {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
@@ -1053,7 +1079,13 @@ pub fn fetch_http_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, Stri
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
         if !ok {
-            return Err("WinHTTP binary download failed".into());
+            return Err("network request failed (offline, proxy or TLS error)".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        if body.len() > max_bytes {
+            return Err("download exceeds size limit".into());
         }
         Ok(body)
     }
@@ -1062,7 +1094,7 @@ pub fn fetch_http_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, Stri
 /// Extracts a 32-char Chrome Web Store ID from a Store URL or bare ID string.
 pub fn parse_store_extension_id(input: &str) -> Option<String> {
     let trimmed = input.trim();
-    if is_crx_id(trimmed) {
+    if crate::crx::is_crx_id(trimmed) {
         return Some(trimmed.to_string());
     }
     let parsed = Url::parse(trimmed).ok()?;
@@ -1071,15 +1103,11 @@ pub fn parse_store_extension_id(input: &str) -> Option<String> {
         return None;
     }
     for seg in parsed.path_segments()? {
-        if is_crx_id(seg) {
+        if crate::crx::is_crx_id(seg) {
             return Some(seg.to_string());
         }
     }
     None
-}
-
-fn is_crx_id(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 #[derive(Debug, Clone)]
@@ -1087,29 +1115,46 @@ pub struct ExtensionManifestInfo {
     pub name: String,
     pub version: String,
     pub description: String,
-    pub content_scripts: Vec<(Vec<String>, Vec<String>, bool)>,
 }
 
-/// Reads an unpacked Chromium extension's `manifest.json` (and `_locales/en/messages.json` if used).
+/// Reads an unpacked Chromium extension's `manifest.json` (and `_locales/<default>/messages.json`).
 pub fn inspect_unpacked_extension(dir: &Path) -> Result<ExtensionManifestInfo, String> {
     let manifest_path = dir.join("manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)
         .map_err(|_| "Selected folder has no manifest.json".to_string())?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid manifest.json: {e}"))?;
+    let val: serde_json::Value = serde_json::from_str(crate::crx::strip_bom(&raw))
+        .map_err(|e| format!("Invalid manifest.json: {e}"))?;
 
-    let locales_json: Option<serde_json::Value> = ["en", "en_US", "en_GB"]
+    let default_locale = val
+        .get("default_locale")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut locale_order: Vec<String> = Vec::new();
+    if let Some(dl) = default_locale {
+        locale_order.push(dl);
+    }
+    for l in ["en", "en_US", "en_GB"] {
+        if !locale_order.iter().any(|x| x == l) {
+            locale_order.push(l.to_string());
+        }
+    }
+    let locales_json: Option<serde_json::Value> = locale_order
         .iter()
-        .find_map(|loc| std::fs::read_to_string(dir.join("_locales").join(loc).join("messages.json")).ok())
-        .and_then(|s| serde_json::from_str(&s).ok());
+        .find_map(|loc| {
+            std::fs::read_to_string(dir.join("_locales").join(loc).join("messages.json")).ok()
+        })
+        .and_then(|s| serde_json::from_str(crate::crx::strip_bom(&s)).ok());
 
     let resolve_msg = |s: &str| -> String {
         if let Some(key) = s.strip_prefix("__MSG_").and_then(|r| r.strip_suffix("__")) {
-            if let Some(loc) = &locales_json {
-                if let Some(m) = loc.get(key).or_else(|| loc.get(key.to_ascii_lowercase().as_str())) {
-                    if let Some(text) = m.get("message").and_then(|v| v.as_str()) {
-                        return text.to_string();
-                    }
+            if let Some(serde_json::Value::Object(map)) = &locales_json {
+                // Chromium message keys are case-insensitive.
+                let found = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v);
+                if let Some(text) = found.and_then(|m| m.get("message")).and_then(|v| v.as_str()) {
+                    return text.to_string();
                 }
             }
         }
@@ -1130,286 +1175,415 @@ pub fn inspect_unpacked_extension(dir: &Path) -> Result<ExtensionManifestInfo, S
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let mut content_scripts = Vec::new();
-    if let Some(arr) = val.get("content_scripts").and_then(|v| v.as_array()) {
-        for item in arr {
-            let matches: Vec<String> = item
-                .get("matches")
-                .and_then(|v| v.as_array())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let js_files: Vec<String> = item
-                .get("js")
-                .and_then(|v| v.as_array())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let run_start = item
-                .get("run_at")
-                .and_then(|v| v.as_str())
-                .is_some_and(|r| r == "document_start");
-            if !matches.is_empty() && !js_files.is_empty() {
-                content_scripts.push((matches, js_files, run_start));
-            }
-        }
-    }
-
     Ok(ExtensionManifestInfo {
         name: resolve_msg(name_raw),
         version,
         description: resolve_msg(desc_raw),
-        content_scripts,
     })
 }
 
-/// Strips CRX3 header (`"Cr24"` magic + u32 version 3 + u32 header_len) and returns the inner ZIP slice.
+/// Back-compat wrapper kept for callers/tests that only need the ZIP payload.
+#[allow(dead_code)]
 pub fn parse_crx3_zip(bytes: &[u8]) -> Result<&[u8], String> {
-    if bytes.len() < 12 || &bytes[0..4] != b"Cr24" {
-        return Err("Not a valid CRX3 archive".into());
-    }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != 3 {
-        return Err(format!("Unsupported CRX version {version}"));
-    }
-    let hdr_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let zip_start = 12usize
-        .checked_add(hdr_len)
-        .ok_or_else(|| "Corrupt CRX3 header".to_string())?;
-    if zip_start >= bytes.len() {
-        return Err("CRX3 header exceeds file size".into());
-    }
-    Ok(&bytes[zip_start..])
+    crate::crx::parse_crx3_zip(bytes)
 }
 
-/// Unpacks a CRX3 extension downloaded from the Chrome Web Store into `extensions_root/<id>`.
+/// The installed WebView2 runtime's version (e.g. `"143.0.3650.75"`). Its major number matches the
+/// Chromium major, which the Web Store update service uses to decide whether it may serve a CRX
+/// (extensions with `minimum_chrome_version` above `prodversion` get an empty 204 response).
+pub fn runtime_browser_version(env: &ICoreWebView2Environment) -> String {
+    unsafe {
+        let mut v = PWSTR::null();
+        if env.BrowserVersionString(&mut v).is_ok() && !v.is_null() {
+            let s = take_pwstr(v);
+            // Strip channel suffixes like "143.0.3650.75 beta".
+            let ver = s.split_whitespace().next().unwrap_or("").to_string();
+            if ver.split('.').count() == 4 && ver.split('.').all(|p| p.parse::<u32>().is_ok()) {
+                return ver;
+            }
+        }
+    }
+    "131.0.6778.204".to_string()
+}
+
+fn send_install_error(
+    proxy: &tao::event_loop::EventLoopProxy<EngineEvent>,
+    ext_id: String,
+    store_url: Option<String>,
+    error: String,
+) {
+    let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
+        ext_id,
+        name: String::new(),
+        version: String::new(),
+        description: String::new(),
+        dir_path: String::new(),
+        store_url,
+        error: Some(error),
+    });
+}
+
+/// Downloads a CRX3 from the Chrome Web Store and unpacks it into
+/// `extensions_root/<id>/<version>` in a form Chromium's unpacked loader accepts:
+/// `_metadata` removed and the developer public key written to `manifest.json` (`key`) so the
+/// extension keeps its real Web Store ID.
 pub fn install_extension_from_store_async(
     input: String,
     extensions_root: std::path::PathBuf,
+    prodversion: String,
     proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
 ) {
     std::thread::spawn(move || {
         let Some(ext_id) = parse_store_extension_id(&input) else {
-            let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                ext_id: String::new(),
-                name: String::new(),
-                version: String::new(),
-                description: String::new(),
-                dir_path: String::new(),
-                store_url: None,
-                error: Some("Paste a Chrome Web Store link or 32-letter extension ID".into()),
-            });
+            send_install_error(
+                &proxy,
+                String::new(),
+                None,
+                "Paste a Chrome Web Store link or 32-letter extension ID".into(),
+            );
             return;
         };
         let crx_url = format!(
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.204&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+            "https://clients2.google.com/service/update2/crx?response=redirect&os=win&arch=x64&os_arch=x86_64&nacl_arch=x86-64&prod=chromecrx&prodchannel=&prodversion={prodversion}&lang=en-US&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
         );
-        let bytes = match fetch_http_bytes(&crx_url, 64 * 1024 * 1024) {
+        let bytes = match fetch_http_bytes(&crx_url, 128 * 1024 * 1024) {
+            Ok(b) if b.is_empty() => {
+                send_install_error(
+                    &proxy,
+                    ext_id,
+                    Some(input),
+                    "The Chrome Web Store did not serve this extension (it may be removed, \
+                     Manifest V2-only, or need a newer browser version)"
+                        .into(),
+                );
+                return;
+            }
             Ok(b) => b,
             Err(e) => {
-                let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                    ext_id,
-                    name: String::new(),
-                    version: String::new(),
-                    description: String::new(),
-                    dir_path: String::new(),
-                    store_url: Some(input),
-                    error: Some(format!("Download failed: {e}")),
-                });
+                let msg = if e == "HTTP 204" {
+                    "The Chrome Web Store did not serve this extension (it may be removed, \
+                     Manifest V2-only, or need a newer browser version)"
+                        .to_string()
+                } else {
+                    format!("Download failed: {e}")
+                };
+                send_install_error(&proxy, ext_id, Some(input), msg);
                 return;
             }
         };
-        let zip_slice = match parse_crx3_zip(&bytes) {
-            Ok(z) => z,
+        let crx = match crate::crx::parse_crx3(&bytes, Some(ext_id.as_str())) {
+            Ok(c) => c,
             Err(e) => {
-                let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                    ext_id,
-                    name: String::new(),
-                    version: String::new(),
-                    description: String::new(),
-                    dir_path: String::new(),
-                    store_url: Some(input),
-                    error: Some(e),
-                });
+                send_install_error(&proxy, ext_id, Some(input), e);
                 return;
             }
         };
-        let target_dir = extensions_root.join(&ext_id);
-        let _ = std::fs::remove_dir_all(&target_dir);
-        if std::fs::create_dir_all(&target_dir).is_err() {
-            let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                ext_id,
-                name: String::new(),
-                version: String::new(),
-                description: String::new(),
-                dir_path: String::new(),
-                store_url: Some(input),
-                error: Some("Could not create extension directory".into()),
-            });
+
+        // Extract into a staging dir first, then move into `<id>/<version>`. A previous version
+        // that WebView2 still holds open is left alone instead of being half-deleted.
+        let ext_dir = extensions_root.join(&ext_id);
+        let staging = ext_dir.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&ext_dir);
+        if let Err(e) = crate::crx::extract_zip(crx.zip, &staging) {
+            let _ = std::fs::remove_dir_all(&staging);
+            send_install_error(&proxy, ext_id, Some(input), e);
             return;
         }
-        let cursor = std::io::Cursor::new(zip_slice);
-        let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
-            let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
+        if let Err(e) = crate::crx::sanitize_unpacked_dir(&staging) {
+            let _ = std::fs::remove_dir_all(&staging);
+            send_install_error(
+                &proxy,
                 ext_id,
-                name: String::new(),
-                version: String::new(),
-                description: String::new(),
-                dir_path: String::new(),
-                store_url: Some(input),
-                error: Some("Could not open extension ZIP payload".into()),
-            });
+                Some(input),
+                format!("Could not remove _metadata folder: {e}"),
+            );
             return;
-        };
-        for idx in 0..archive.len() {
-            let Ok(mut entry) = archive.by_index(idx) else {
-                continue;
-            };
-            let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let out_path = target_dir.join(rel_path);
-            if entry.is_dir() {
-                let _ = std::fs::create_dir_all(&out_path);
-            } else {
-                if let Some(p) = out_path.parent() {
-                    let _ = std::fs::create_dir_all(p);
-                }
-                if let Ok(mut out_file) = std::fs::File::create(&out_path) {
-                    let _ = std::io::copy(&mut entry, &mut out_file);
-                }
-            }
         }
-        match inspect_unpacked_extension(&target_dir) {
-            Ok(info) => {
-                let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                    ext_id,
-                    name: info.name,
-                    version: info.version,
-                    description: info.description,
-                    dir_path: target_dir.to_string_lossy().into_owned(),
-                    store_url: Some(input),
-                    error: None,
-                });
-            }
+        if let Some(key) = &crx.public_key {
+            let _ = crate::crx::inject_manifest_key(&staging, key);
+        }
+        let info = match inspect_unpacked_extension(&staging) {
+            Ok(i) => i,
             Err(e) => {
-                let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
-                    ext_id,
-                    name: String::new(),
-                    version: String::new(),
-                    description: String::new(),
-                    dir_path: String::new(),
-                    store_url: Some(input),
-                    error: Some(e),
-                });
+                let _ = std::fs::remove_dir_all(&staging);
+                send_install_error(&proxy, ext_id, Some(input), e);
+                return;
+            }
+        };
+        let safe_ver: String = info
+            .version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        let safe_ver = if safe_ver.is_empty() { "0".to_string() } else { safe_ver };
+        let mut target = ext_dir.join(&safe_ver);
+        if target.exists() && std::fs::remove_dir_all(&target).is_err() {
+            // Same version is loaded and locked: install beside it.
+            target = ext_dir.join(format!("{safe_ver}_{}", chrono::Utc::now().timestamp()));
+        }
+        if let Err(e) = std::fs::rename(&staging, &target) {
+            let _ = std::fs::remove_dir_all(&staging);
+            send_install_error(
+                &proxy,
+                ext_id,
+                Some(input),
+                format!("Could not finalize extension folder: {e}"),
+            );
+            return;
+        }
+        // Best-effort cleanup of older versions / stale staging dirs (locked ones stay until next time).
+        if let Ok(rd) = std::fs::read_dir(&ext_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p != target && p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
             }
         }
+        let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
+            ext_id,
+            name: info.name,
+            version: info.version,
+            description: info.description,
+            dir_path: target.to_string_lossy().into_owned(),
+            store_url: Some(input),
+            error: None,
+        });
     });
 }
 
-/// Registers an unpacked extension folder with WebView2's native `ICoreWebView2Profile7::AddBrowserExtension`.
-pub fn add_browser_extension_to_webview(webview: &WebView, dir: &Path) -> Result<String, String> {
-    unsafe {
-        let wv13 = webview
-            .webview()
-            .cast::<ICoreWebView2_13>()
-            .map_err(|e| format!("ICoreWebView2_13 unavailable: {e}"))?;
-        let profile = wv13
-            .Profile()
-            .map_err(|e| format!("WebView2 Profile unavailable: {e}"))?;
-        let profile7 = profile
-            .cast::<ICoreWebView2Profile7>()
-            .map_err(|e| format!("ICoreWebView2Profile7 unavailable: {e}"))?;
-        let path_hs = HSTRING::from(dir.to_string_lossy().as_ref());
-        let (tx, rx) = mpsc::channel();
-        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
-            move |err, ext| {
-                let res = (|| -> Result<String, String> {
-                    err.map_err(|e| format!("{e}"))?;
-                    if let Some(ext) = ext {
-                        let mut id_pwstr = PWSTR::null();
-                        ext.Id(&mut id_pwstr).map_err(|e| format!("{e}"))?;
-                        Ok(take_pwstr(id_pwstr))
-                    } else {
-                        Ok(String::new())
-                    }
-                })();
-                let _ = tx.send(res);
-                Ok(())
-            },
-        ));
-        profile7
-            .AddBrowserExtension(&path_hs, &handler)
-            .map_err(|e| format!("AddBrowserExtension failed: {e}"))?;
-        webview2_com::wait_with_pump(rx)
-            .map_err(|e| format!("wait_with_pump failed: {e}"))?
+/// One Sift-managed extension as it should exist in a WebView2 profile.
+#[derive(Debug, Clone)]
+pub struct ExtSyncEntry {
+    pub item_id: String,
+    pub dir: std::path::PathBuf,
+    /// WebView2 ID from a previous successful registration (empty if never registered).
+    pub native_id: String,
+    pub enabled: bool,
+    /// True when this exact folder/version has already been registered in this profile.
+    pub loaded_here: bool,
+}
+
+fn hresult_text(e: &windows_core::Error) -> String {
+    let msg = e.message();
+    let msg = msg.trim();
+    if msg.is_empty() {
+        format!("HRESULT 0x{:08X}", e.code().0 as u32)
+    } else {
+        format!("{msg} (0x{:08X})", e.code().0 as u32)
     }
 }
 
-/// Toggles or removes a loaded WebView2 browser extension by native ID.
-pub fn manage_webview_extension(
-    webview: &WebView,
-    native_id: &str,
-    remove: bool,
-    enable: bool,
-) -> Result<(), String> {
-    if native_id.is_empty() {
-        return Ok(());
-    }
-    let target = native_id.to_string();
+fn profile7_of(webview: &WebView) -> Result<ICoreWebView2Profile7, String> {
     unsafe {
         let wv13 = webview
             .webview()
             .cast::<ICoreWebView2_13>()
-            .map_err(|e| format!("{e}"))?;
-        let profile = wv13.Profile().map_err(|e| format!("{e}"))?;
-        let profile7 = profile
+            .map_err(|_| "WebView2 runtime is too old for extensions (update Microsoft Edge WebView2 Runtime)".to_string())?;
+        let profile = wv13
+            .Profile()
+            .map_err(|e| format!("WebView2 profile unavailable: {}", hresult_text(&e)))?;
+        profile
             .cast::<ICoreWebView2Profile7>()
-            .map_err(|e| format!("{e}"))?;
-        let (tx, rx) = mpsc::channel();
-        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
-            move |err, list| {
-                if err.is_ok() {
-                    if let Some(list) = list {
-                        let mut count = 0u32;
-                        let _ = list.Count(&mut count);
-                        for i in 0..count {
-                            if let Ok(ext) = list.GetValueAtIndex(i) {
-                                let mut id_pwstr = PWSTR::null();
-                                if ext.Id(&mut id_pwstr).is_ok() {
-                                    let id = take_pwstr(id_pwstr);
-                                    if id == target {
-                                        if remove {
-                                            let h = BrowserExtensionRemoveCompletedHandler::create(
-                                                Box::new(|_| Ok(())),
-                                            );
-                                            let _ = ext.Remove(&h);
-                                        } else {
-                                            let h = BrowserExtensionEnableCompletedHandler::create(
-                                                Box::new(|_| Ok(())),
-                                            );
-                                            let _ = ext.Enable(enable, &h);
-                                        }
-                                    }
-                                }
+            .map_err(|_| "WebView2 runtime is too old for extensions (needs 1.0.2210+; update Microsoft Edge WebView2 Runtime)".to_string())
+    }
+}
+
+/// Counts outstanding async operations of one sync pass; fires `ExtensionSyncDone` when it hits zero.
+struct SyncTracker {
+    pending: std::cell::Cell<usize>,
+    profile_key: String,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+}
+
+impl SyncTracker {
+    fn begin(&self) {
+        self.pending.set(self.pending.get() + 1);
+    }
+    fn end(&self) {
+        let n = self.pending.get().saturating_sub(1);
+        self.pending.set(n);
+        if n == 0 {
+            let _ = self.proxy.send_event(EngineEvent::ExtensionSyncDone {
+                profile_key: self.profile_key.clone(),
+                error: None,
+            });
+        }
+    }
+}
+
+/// Reconciles the WebView2 profile behind `webview` with Sift's extension list, fully async
+/// (all completion handlers run later on the UI thread; nothing pumps messages re-entrantly):
+///
+/// * IDs in `tombstones` (removed in Sift) are removed from the profile.
+/// * Enabled entries not yet registered at their current folder are added (Chromium treats an
+///   add of an already-installed ID as an in-place update, keeping its storage).
+/// * Registered entries get their enabled state corrected.
+///
+/// Each add reports `EngineEvent::ExtensionRegistered`; the pass ends with `ExtensionSyncDone`.
+pub fn sync_profile_extensions(
+    webview: &WebView,
+    profile_key: String,
+    entries: Vec<ExtSyncEntry>,
+    tombstones: Vec<String>,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+) -> Result<(), String> {
+    let profile7 = profile7_of(webview)?;
+    let tracker = std::rc::Rc::new(SyncTracker {
+        pending: std::cell::Cell::new(1), // the GetBrowserExtensions call itself
+        profile_key: profile_key.clone(),
+        proxy: proxy.clone(),
+    });
+    let profile_for_cb = profile7.clone();
+    let tracker_cb = tracker.clone();
+    let proxy_cb = proxy.clone();
+    let key_cb = profile_key.clone();
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+        move |err, list| {
+            let tracker = tracker_cb;
+            if let Err(e) = err {
+                let msg = hresult_text(&e);
+                for en in &entries {
+                    let _ = proxy_cb.send_event(EngineEvent::ExtensionRegistered {
+                        item_id: en.item_id.clone(),
+                        profile_key: key_cb.clone(),
+                        native_id: String::new(),
+                        error: Some(format!("Could not list extensions: {msg}")),
+                    });
+                }
+                tracker.end();
+                return Ok(());
+            }
+
+            // native id -> (extension, is_enabled)
+            let mut present: HashMap<String, (webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2BrowserExtension, bool)> =
+                HashMap::new();
+            if let Some(list) = list {
+                let mut count = 0u32;
+                unsafe {
+                    let _ = list.Count(&mut count);
+                    for i in 0..count {
+                        if let Ok(ext) = list.GetValueAtIndex(i) {
+                            let mut id_pwstr = PWSTR::null();
+                            if ext.Id(&mut id_pwstr).is_ok() {
+                                let id = take_pwstr(id_pwstr);
+                                let mut en = BOOL(1);
+                                let _ = ext.IsEnabled(&mut en);
+                                present.insert(id, (ext, en.as_bool()));
                             }
                         }
                     }
                 }
-                let _ = tx.send(());
-                Ok(())
-            },
-        ));
-        profile7
-            .GetBrowserExtensions(&handler)
-            .map_err(|e| format!("{e}"))?;
-        let _ = webview2_com::wait_with_pump(rx);
+            }
+
+            // 1) Removals.
+            for id in &tombstones {
+                if let Some((ext, _)) = present.get(id) {
+                    tracker.begin();
+                    let t = tracker.clone();
+                    let h = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                        t.end();
+                        Ok(())
+                    }));
+                    if unsafe { ext.Remove(&h) }.is_err() {
+                        tracker.end();
+                    }
+                }
+            }
+
+            // 2) Adds / enable-state fixes.
+            for en in entries {
+                let existing = if en.native_id.is_empty() {
+                    None
+                } else {
+                    present.get(&en.native_id)
+                };
+                match existing {
+                    Some((ext, is_enabled)) if en.loaded_here => {
+                        if *is_enabled != en.enabled {
+                            tracker.begin();
+                            let t = tracker.clone();
+                            let h = BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                move |_| {
+                                    t.end();
+                                    Ok(())
+                                },
+                            ));
+                            if unsafe { ext.Enable(en.enabled, &h) }.is_err() {
+                                tracker.end();
+                            }
+                        }
+                    }
+                    _ => {
+                        // Not in this profile, or registered from an older folder: (re)add.
+                        // Disabled items that aren't present are left out entirely.
+                        if !en.enabled && existing.is_none() {
+                            continue;
+                        }
+                        let path_hs = HSTRING::from(en.dir.to_string_lossy().as_ref());
+                        tracker.begin();
+                        let t = tracker.clone();
+                        let px = proxy_cb.clone();
+                        let pk = key_cb.clone();
+                        let item_id = en.item_id.clone();
+                        let want_enabled = en.enabled;
+                        let add_handler = ProfileAddBrowserExtensionCompletedHandler::create(
+                            Box::new(move |err, ext| {
+                                let mut native_id = String::new();
+                                let error = match err {
+                                    Err(e) => Some(hresult_text(&e)),
+                                    Ok(()) => match ext {
+                                        Some(ext) => unsafe {
+                                            let mut id_pwstr = PWSTR::null();
+                                            if ext.Id(&mut id_pwstr).is_ok() {
+                                                native_id = take_pwstr(id_pwstr);
+                                            }
+                                            if !want_enabled {
+                                                let h = BrowserExtensionEnableCompletedHandler::create(
+                                                    Box::new(|_| Ok(())),
+                                                );
+                                                let _ = ext.Enable(false, &h);
+                                            }
+                                            None
+                                        },
+                                        None => Some("WebView2 returned no extension".into()),
+                                    },
+                                };
+                                let _ = px.send_event(EngineEvent::ExtensionRegistered {
+                                    item_id,
+                                    profile_key: pk,
+                                    native_id,
+                                    error,
+                                });
+                                t.end();
+                                Ok(())
+                            }),
+                        );
+                        let call = unsafe { profile_for_cb.AddBrowserExtension(&path_hs, &add_handler) };
+                        if let Err(e) = call {
+                            let _ = proxy_cb.send_event(EngineEvent::ExtensionRegistered {
+                                item_id: en.item_id.clone(),
+                                profile_key: key_cb.clone(),
+                                native_id: String::new(),
+                                error: Some(hresult_text(&e)),
+                            });
+                            tracker.end();
+                        }
+                    }
+                }
+            }
+            tracker.end(); // the list call
+            Ok(())
+        },
+    ));
+    let start = unsafe { profile7.GetBrowserExtensions(&handler) };
+    if let Err(e) = start {
+        // Handler will never run; report so the app clears its in-flight flag.
+        let _ = proxy.send_event(EngineEvent::ExtensionSyncDone {
+            profile_key,
+            error: Some(hresult_text(&e)),
+        });
+        return Err(hresult_text(&e));
     }
     Ok(())
 }
@@ -1424,6 +1598,14 @@ mod tests {
             parse_store_extension_id(
                 "https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm"
             ),
+            Some("cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string())
+        );
+        assert_eq!(
+            parse_store_extension_id("https://example.com/cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+            None
+        );
+        assert_eq!(
+            parse_store_extension_id("  cjpalhdlnbpafiamejdnhcphjbkeiagm "),
             Some("cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string())
         );
         let mut fake_crx = Vec::from(*b"Cr24");

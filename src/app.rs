@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -20,14 +20,14 @@ use wry::{
 };
 
 use crate::engine::{
-    add_browser_extension_to_webview, apply_dwm_window_style, attach_accelerator_hook,
+    apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
-    inspect_unpacked_extension, install_extension_from_store_async, manage_webview_extension,
+    inspect_unpacked_extension, install_extension_from_store_async, runtime_browser_version,
     query_renderer_memory_mb, query_total_tree_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
-    set_window_class_bg, set_zoom, stop_loading, trim_process_tree_working_set, EngineEvent,
-    FilterContext, PreviewPurpose,
+    set_window_class_bg, set_zoom, stop_loading, sync_profile_extensions,
+    trim_process_tree_working_set, EngineEvent, ExtSyncEntry, FilterContext, PreviewPurpose,
 };
 use crate::prefs::{
     AddressPlace, GpuMode, Look, NewTabPlace, Preferences, TabsLayout, WindowControlsStyle,
@@ -72,6 +72,15 @@ struct App {
     contact: ContactCard,
     cards: Vec<PaymentCard>,
     extensions: Vec<ExtensionItem>,
+    /// Native WebView2 IDs removed in Sift; purged from each profile on its next sync.
+    ext_tombstones: Vec<String>,
+    /// WebView2 profiles reconciled since the last extension change.
+    ext_synced_profiles: HashSet<String>,
+    /// Profiles with a sync pass in flight, and ones that changed again meanwhile.
+    ext_sync_inflight: HashSet<String>,
+    ext_sync_dirty: HashSet<String>,
+    /// Item IDs whose next successful registration should toast "Installed ...".
+    ext_announce: HashSet<String>,
 
     closed_tabs: Vec<ClosedTab>,
     recent_tab_ids: Vec<String>,
@@ -212,6 +221,7 @@ impl App {
         store::save_json("styles.json", &self.site_styles);
         store::save_json("me.json", &self.contact);
         store::save_json("extensions.json", &self.extensions);
+        store::save_json("extension_tombstones.json", &self.ext_tombstones);
         store::save_vault("vault.bin", &self.credentials);
         store::save_vault("cards.bin", &self.cards);
     }
@@ -522,14 +532,6 @@ impl App {
             return;
         }
         self.enforce_live_tab_cap();
-        let space = self
-            .session
-            .spaces
-            .iter()
-            .find(|s| s.id == tab.space_id)
-            .cloned()
-            .unwrap_or_else(Space::personal);
-
         let host = tab.host();
         let shield_css = {
             let ctx = self.filter_ctx.read().unwrap();
@@ -662,33 +664,17 @@ impl App {
                 let _ = &tid_ipc;
             });
 
+        let ext_profile = self.tab_profile_name(&tab);
         if tab.private {
             builder = builder.with_incognito(true);
-        } else {
-            let prof_id = if space.profile_id.is_empty() {
-                &self.session.active_profile_id
-            } else {
-                &space.profile_id
-            };
-            let prof_name = self.profile_by_id(prof_id).webview_profile_name();
-            builder = builder.with_profile_name(&prof_name);
+        } else if let Some(prof_name) = &ext_profile {
+            builder = builder.with_profile_name(prof_name);
+            // "Add to Sift" button on Chrome Web Store detail pages (no-op on every other host).
+            builder = builder.with_initialization_script(&scripts::store_install_button_script(&tab.id));
         }
-
-        // Inject enabled unpacked Chromium content scripts if applicable
-        for ext in &self.extensions {
-            if ext.enabled && (!tab.private || ext.allow_private) && !ext.dir_path.is_empty() {
-                if let Ok(info) = inspect_unpacked_extension(Path::new(&ext.dir_path)) {
-                    for (_matches, js_files, _run_start) in info.content_scripts {
-                        for rel in js_files {
-                            let script_path = Path::new(&ext.dir_path).join(rel);
-                            if let Ok(code) = std::fs::read_to_string(&script_path) {
-                                builder = builder.with_initialization_script(&code);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Extensions run natively through WebView2 (`AddBrowserExtension`, synced per profile below).
+        // The old fallback that injected every content script into every page's main world is gone:
+        // it ignored `matches`, had no `chrome.*` APIs, and double-ran scripts once native loading works.
 
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.tab_urls.insert(tab.id.clone(), tab.url.clone());
@@ -716,7 +702,214 @@ impl App {
                 t.is_live = true;
                 t.sleeping = false;
             }
+            // First live WebView of this profile since the last change: reconcile its extensions.
+            if let Some(prof) = ext_profile {
+                if !self.ext_synced_profiles.contains(&prof) {
+                    self.sync_extensions_for_profile(&prof);
+                }
+            }
         }
+    }
+
+    /// WebView2 profile name a tab runs in; `None` for private (InPrivate) tabs, whose profile
+    /// shares Chromium's extension registry with the regular one and must never be modified.
+    fn tab_profile_name(&self, tab: &Tab) -> Option<String> {
+        if tab.private {
+            return None;
+        }
+        let space_profile = self
+            .session
+            .spaces
+            .iter()
+            .find(|s| s.id == tab.space_id)
+            .map(|s| s.profile_id.clone())
+            .unwrap_or_else(|| Space::personal().profile_id);
+        let prof_id = if space_profile.is_empty() {
+            self.session.active_profile_id.clone()
+        } else {
+            space_profile
+        };
+        Some(self.profile_by_id(&prof_id).webview_profile_name())
+    }
+
+    /// Distinct profile names that currently have at least one live tab WebView.
+    fn live_extension_profiles(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for tab_id in self.tab_wvs.keys() {
+            if let Some(tab) = self.session.tabs.iter().find(|t| &t.id == tab_id) {
+                if let Some(p) = self.tab_profile_name(tab) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn sync_extensions_for_profile(&mut self, profile: &str) {
+        if self.ext_sync_inflight.contains(profile) {
+            self.ext_sync_dirty.insert(profile.to_string());
+            return;
+        }
+        let wv_tab = self.tab_wvs.keys().find(|tid| {
+            self.session
+                .tabs
+                .iter()
+                .find(|t| &t.id == *tid)
+                .and_then(|t| self.tab_profile_name(t))
+                .as_deref()
+                == Some(profile)
+        });
+        let Some(wv) = wv_tab.and_then(|tid| self.tab_wvs.get(tid)) else {
+            // Nothing live in this profile; it syncs when its first tab opens.
+            self.ext_synced_profiles.remove(profile);
+            return;
+        };
+        let entries: Vec<ExtSyncEntry> = self
+            .extensions
+            .iter()
+            .filter(|e| !e.dir_path.is_empty())
+            .map(|e| ExtSyncEntry {
+                item_id: e.id.clone(),
+                dir: PathBuf::from(&e.dir_path),
+                native_id: e.native_id.clone(),
+                enabled: e.enabled,
+                loaded_here: e.loaded_profiles.iter().any(|p| p == profile),
+            })
+            .collect();
+        match sync_profile_extensions(
+            wv,
+            profile.to_string(),
+            entries,
+            self.ext_tombstones.clone(),
+            self.proxy.clone(),
+        ) {
+            Ok(()) => {
+                self.ext_sync_inflight.insert(profile.to_string());
+                self.ext_synced_profiles.insert(profile.to_string());
+            }
+            Err(e) => {
+                for ext in &mut self.extensions {
+                    ext.last_error = Some(e.clone());
+                }
+                self.ext_announce.clear();
+                self.show_toast(&format!("Extensions unavailable: {e}"));
+                self.push_overlay_state();
+            }
+        }
+    }
+
+    /// Re-reconciles every live profile now; profiles without live tabs sync when they next open one.
+    fn resync_all_extensions(&mut self) {
+        self.ext_synced_profiles.clear();
+        for p in self.live_extension_profiles() {
+            self.sync_extensions_for_profile(&p);
+        }
+    }
+
+    fn has_live_extension_profile(&self) -> bool {
+        !self.live_extension_profiles().is_empty()
+    }
+
+    /// Unpacked folders load in place (live-editable for developers), unless they contain
+    /// reserved `_` entries Chromium refuses, e.g. `_metadata` in a folder copied out of another
+    /// browser's profile: then a sanitized copy managed by Sift is loaded instead.
+    fn loadable_unpacked_dir(picked: &Path) -> Result<PathBuf, String> {
+        if crate::crx::illegal_reserved_names(picked).is_empty() {
+            return Ok(picked.to_path_buf());
+        }
+        let copy = store::data_dir()
+            .join("extensions")
+            .join(format!("unpacked-{}", Uuid::new_v4().simple()));
+        crate::crx::copy_dir_recursive(picked, &copy)
+            .map_err(|e| format!("Could not copy extension folder: {e}"))?;
+        let _ = crate::crx::sanitize_unpacked_dir(&copy);
+        let bad = crate::crx::illegal_reserved_names(&copy);
+        if !bad.is_empty() {
+            let _ = std::fs::remove_dir_all(&copy);
+            return Err(format!(
+                "Can't load: file names starting with \"_\" are reserved by Chromium ({})",
+                bad.join(", ")
+            ));
+        }
+        Ok(copy)
+    }
+
+    fn start_store_install(&mut self, input: &str) {
+        let input = input.trim();
+        if input.is_empty() {
+            return;
+        }
+        self.show_toast("Downloading extension from Chrome Web Store...");
+        install_extension_from_store_async(
+            input.to_string(),
+            store::data_dir().join("extensions"),
+            runtime_browser_version(&self.env),
+            self.proxy.clone(),
+        );
+    }
+
+    /// Adds or updates an extension item (matched by `id`, else by folder) and loads it everywhere.
+    fn upsert_extension(
+        &mut self,
+        id: String,
+        info: crate::engine::ExtensionManifestInfo,
+        dir: &Path,
+        store_url: Option<String>,
+    ) -> String {
+        let dir_s = dir.to_string_lossy().into_owned();
+        let pos = self
+            .extensions
+            .iter()
+            .position(|e| e.id == id)
+            .or_else(|| self.extensions.iter().position(|e| e.dir_path == dir_s));
+        let item_id = if let Some(pos) = pos {
+            let e = &mut self.extensions[pos];
+            e.name = info.name;
+            e.version = info.version;
+            e.description = info.description;
+            e.dir_path = dir_s;
+            if store_url.is_some() {
+                e.store_url = store_url;
+            }
+            e.last_error = None;
+            e.loaded_profiles.clear(); // new folder/version: re-register in every profile
+            e.id.clone()
+        } else {
+            self.extensions.push(ExtensionItem {
+                id: id.clone(),
+                native_id: String::new(),
+                name: info.name,
+                version: info.version,
+                description: info.description,
+                dir_path: dir_s,
+                store_url,
+                enabled: true,
+                allow_private: false,
+                pinned: true,
+                last_error: None,
+                loaded_profiles: Vec::new(),
+            });
+            id
+        };
+        self.ext_announce.insert(item_id.clone());
+        item_id
+    }
+
+    /// After adding extensions: sync live profiles, or say when they will activate.
+    fn activate_new_extensions(&mut self, name_for_toast: &str) {
+        if self.has_live_extension_profile() {
+            self.resync_all_extensions();
+        } else {
+            self.ext_synced_profiles.clear();
+            self.show_toast(&format!(
+                "Added {name_for_toast} - it activates when you open a web page"
+            ));
+        }
+        self.push_overlay_state();
+        self.push_chrome_state();
+        self.save_all();
     }
 
     fn sleep_tab(&mut self, tab_id: &str) {
@@ -3128,24 +3321,8 @@ impl App {
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_string();
-                        if !id.is_empty() && !self.extensions.iter().any(|e| e.id == id) {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
-                            self.extensions.push(ExtensionItem {
-                                id,
-                                native_id,
-                                name: info.name,
-                                version: info.version,
-                                description: info.description,
-                                dir_path: dir.to_string_lossy().into_owned(),
-                                store_url: None,
-                                enabled: true,
-                                allow_private: false,
-                                pinned: true,
-                            });
+                        if !id.is_empty() {
+                            self.upsert_extension(id, info, &dir, None);
                             ext_added += 1;
                         }
                     }
@@ -3153,20 +3330,17 @@ impl App {
                 self.last_import_summary = Some(format!(
                     "Imported {bm_added} bookmarks & {ext_added} extensions"
                 ));
-                self.push_chrome_state();
-                self.save_all();
                 self.show_toast(&format!("Imported {bm_added} bookmarks & {ext_added} extensions"));
+                if ext_added > 0 {
+                    self.activate_new_extensions(&format!("{ext_added} extensions"));
+                } else {
+                    self.push_chrome_state();
+                    self.save_all();
+                }
             }
             "installExtensionFromStore" => {
-                let input = msg.get("input").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                if !input.is_empty() {
-                    self.show_toast("Downloading extension from Chrome Web Store...");
-                    install_extension_from_store_async(
-                        input,
-                        store::data_dir().join("extensions"),
-                        self.proxy.clone(),
-                    );
-                }
+                let input = msg.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                self.start_store_install(&input);
             }
             "openChromeWebStore" => {
                 self.open_new_tab(
@@ -3177,30 +3351,21 @@ impl App {
                 );
             }
             "loadUnpackedExtension" => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match inspect_unpacked_extension(&dir) {
-                        Ok(info) => {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
-                            let id = Uuid::new_v4().to_string();
-                            self.extensions.push(ExtensionItem {
-                                id,
-                                native_id,
-                                name: info.name.clone(),
-                                version: info.version,
-                                description: info.description,
-                                dir_path: dir.to_string_lossy().into_owned(),
-                                store_url: None,
-                                enabled: true,
-                                allow_private: false,
-                                pinned: true,
-                            });
-                            self.push_overlay_state();
-                            self.save_all();
-                            self.show_toast(&format!("Loaded extension {}", info.name));
+                if let Some(picked) = rfd::FileDialog::new().pick_folder() {
+                    let prepared = inspect_unpacked_extension(&picked)
+                        .and_then(|info| Self::loadable_unpacked_dir(&picked).map(|dir| (info, dir)));
+                    match prepared {
+                        Ok((info, dir)) => {
+                            let name = info.name.clone();
+                            let dir_s = dir.to_string_lossy().into_owned();
+                            let id = self
+                                .extensions
+                                .iter()
+                                .find(|e| e.dir_path == dir_s)
+                                .map(|e| e.id.clone())
+                                .unwrap_or_else(|| Uuid::new_v4().to_string());
+                            self.upsert_extension(id, info, &dir, None);
+                            self.activate_new_extensions(&name);
                         }
                         Err(e) => self.show_toast(&e),
                     }
@@ -3209,20 +3374,13 @@ impl App {
             "toggleExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let en = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let native_id = self
-                    .extensions
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map(|e| e.native_id.clone())
-                    .unwrap_or_default();
-                if !native_id.is_empty() {
-                    if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                        let _ = manage_webview_extension(wv, &native_id, false, en);
-                    }
-                }
                 if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
                     e.enabled = en;
+                    if en {
+                        e.last_error = None;
+                    }
                 }
+                self.resync_all_extensions();
                 self.push_overlay_state();
                 self.save_all();
             }
@@ -3234,15 +3392,26 @@ impl App {
                 }
                 self.save_all();
             }
+            "retryExtension" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
+                    e.last_error = None;
+                    e.loaded_profiles.clear();
+                    let name = e.name.clone();
+                    self.ext_announce.insert(id.to_string());
+                    self.activate_new_extensions(&name);
+                }
+            }
             "removeExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(pos) = self.extensions.iter().position(|e| e.id == id) {
                     let ext = self.extensions.remove(pos);
-                    if !ext.native_id.is_empty() {
-                        if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                            let _ = manage_webview_extension(wv, &ext.native_id, true, false);
-                        }
+                    self.ext_announce.remove(&ext.id);
+                    if !ext.native_id.is_empty() && !self.ext_tombstones.contains(&ext.native_id) {
+                        self.ext_tombstones.push(ext.native_id.clone());
                     }
+                    // Folder is deleted at next startup (WebView2 may still hold files open now).
+                    self.resync_all_extensions();
                     self.push_overlay_state();
                     self.save_all();
                     self.show_toast("Removed extension");
@@ -4016,6 +4185,24 @@ impl App {
                 self.handle_shortcut(k, sh, al);
             }
             "escapePressed" => self.handle_escape(),
+            "storeInstall" => {
+                // Only honour this from a tab that is actually on the Chrome Web Store, so
+                // arbitrary sites can't trigger installs through the page IPC bridge.
+                let on_store = self
+                    .session
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| url::Url::parse(&t.url).ok())
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .is_some_and(|h| h == "chromewebstore.google.com");
+                if on_store {
+                    if let Some(u) = msg.get("url").and_then(|v| v.as_str()) {
+                        let u = u.to_string();
+                        self.start_store_install(&u);
+                    }
+                }
+            }
             "hoverLink" => {
                 let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let lit = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
@@ -5129,6 +5316,23 @@ pub fn run(initial_url: Option<String>) {
     let site_styles: HashMap<String, String> = store::load_json("styles.json");
     let contact: ContactCard = store::load_json("me.json");
     let extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
+    let ext_tombstones: Vec<String> = store::load_json("extension_tombstones.json");
+    {
+        // Remove folders of removed / superseded extensions while nothing has them open.
+        let in_use: Vec<PathBuf> = extensions
+            .iter()
+            .filter(|e| !e.dir_path.is_empty())
+            .map(|e| PathBuf::from(&e.dir_path))
+            .collect();
+        let managed_root = store::data_dir().join("extensions");
+        store::cleanup_orphan_extension_dirs(&managed_root, &in_use);
+        // Migration: folders unpacked by older builds still contain the Web Store `_metadata`
+        // folder, which made every AddBrowserExtension call fail. Strip it from Sift-managed copies
+        // (never from a user's own in-place unpacked folder).
+        for dir in in_use.iter().filter(|d| d.starts_with(&managed_root)) {
+            let _ = crate::crx::sanitize_unpacked_dir(dir);
+        }
+    }
     let credentials: Vec<Credential> = store::load_vault("vault.bin");
     let cards: Vec<PaymentCard> = store::load_vault("cards.bin");
     let browser_sources = Vec::new();
@@ -5261,6 +5465,11 @@ pub fn run(initial_url: Option<String>) {
         contact,
         cards,
         extensions,
+        ext_tombstones,
+        ext_synced_profiles: HashSet::new(),
+        ext_sync_inflight: HashSet::new(),
+        ext_sync_dirty: HashSet::new(),
+        ext_announce: HashSet::new(),
         closed_tabs: Vec::new(),
         recent_tab_ids: Vec::new(),
         overlay_mode: None,
@@ -5671,29 +5880,57 @@ pub fn run(initial_url: Option<String>) {
                     if let Some(err) = error {
                         app.show_toast(&err);
                     } else if !dir_path.is_empty() {
-                        let native_id = app
-                            .active_tab_id()
-                            .and_then(|aid| app.tab_wvs.get(&aid))
-                            .and_then(|wv| {
-                                add_browser_extension_to_webview(wv, Path::new(&dir_path)).ok()
-                            })
-                            .unwrap_or_default();
-                        app.extensions.retain(|e| e.id != ext_id);
-                        app.extensions.push(ExtensionItem {
-                            id: ext_id,
-                            native_id,
+                        let info = crate::engine::ExtensionManifestInfo {
                             name: name.clone(),
                             version,
                             description,
-                            dir_path,
-                            store_url,
-                            enabled: true,
-                            allow_private: false,
-                            pinned: true,
-                        });
+                        };
+                        app.upsert_extension(ext_id, info, Path::new(&dir_path), store_url);
+                        app.activate_new_extensions(&name);
+                    }
+                }
+                EngineEvent::ExtensionRegistered {
+                    item_id,
+                    profile_key,
+                    native_id,
+                    error,
+                } => {
+                    if let Some(ext) = app.extensions.iter_mut().find(|e| e.id == item_id) {
+                        match error {
+                            Some(err) => {
+                                ext.last_error = Some(err.clone());
+                                ext.loaded_profiles.retain(|p| p != &profile_key);
+                                let name = ext.name.clone();
+                                app.ext_announce.remove(&item_id);
+                                app.show_toast(&format!("Couldn't load {name}: {err}"));
+                            }
+                            None => {
+                                if !native_id.is_empty() {
+                                    ext.native_id = native_id.clone();
+                                }
+                                ext.last_error = None;
+                                if !ext.loaded_profiles.contains(&profile_key) {
+                                    ext.loaded_profiles.push(profile_key);
+                                }
+                                let name = ext.name.clone();
+                                // Re-installing a removed extension: don't purge it again.
+                                app.ext_tombstones.retain(|t| t != &native_id);
+                                if app.ext_announce.remove(&item_id) {
+                                    app.show_toast(&format!("Installed extension {name}"));
+                                }
+                            }
+                        }
                         app.push_overlay_state();
                         app.save_all();
-                        app.show_toast(&format!("Installed extension {name}"));
+                    }
+                }
+                EngineEvent::ExtensionSyncDone { profile_key, error } => {
+                    app.ext_sync_inflight.remove(&profile_key);
+                    if let Some(err) = error {
+                        app.show_toast(&format!("Extension sync failed: {err}"));
+                    }
+                    if app.ext_sync_dirty.remove(&profile_key) {
+                        app.sync_extensions_for_profile(&profile_key);
                     }
                 }
                 EngineEvent::RevealStartup => app.reveal_window_once(),
