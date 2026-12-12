@@ -43,7 +43,6 @@ use crate::state::{
 use crate::store;
 use crate::ui;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// What to do with a URL typed or opened before it reaches a WebView.
 enum UrlRoute {
     /// Already handled (e.g. opened Sift's own Extensions page).
@@ -54,6 +53,7 @@ enum UrlRoute {
     Pass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPreview {
     OverlayBackdrop,
     PageContextMenu,
