@@ -594,6 +594,11 @@ pub fn resolve_input(raw: &str, prefs: &Preferences, shift_pressed: bool) -> Opt
         }
     }
 
+    // `about:extensions` and friends have no `://`, so they would otherwise become a search.
+    if crate::crx::parse_extensions_page_url(text).is_some() {
+        return Some(text.to_string());
+    }
+
     // Explicit scheme
     if text.contains("://") && !text.contains(char::is_whitespace) {
         let u = if prefs.removes_click_ids { strip_click_ids(text) } else { text.to_string() };

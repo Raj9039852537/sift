@@ -2114,6 +2114,7 @@ let omniPicked = -1;
 let omniSuggestions = [];
 let settingsPage = 'general';
 let settingsQuery = '';
+let extFocusId = '';
 let advOpen = {};
 let expandedMore = {};
 let listFilter = '';
@@ -2382,6 +2383,9 @@ function renderNavButtons(container) {
         ? '<svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>'
         : '<svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>'}
     </button>`;
+  }
+  if (STATE.extUi && STATE.extUi.length) {
+    html += `<button class="icon-btn ${STATE.extMenuOpen ? 'active' : ''}" data-ext-menu="1" title="Extensions">${ico('puzzle')}</button>`;
   }
   container.innerHTML = html;
 }
@@ -2850,6 +2854,19 @@ function renderHomeTiles(s) {
 // Unified Overlay Renderer (Omnibox, Settings, SiteCard, Panels, Welcome)
 // =========================================================================
 window.__openSettingsPage = (page) => { settingsQuery = ''; settingsPage = page || 'general'; };
+// Called for chrome://extensions/?id=<id>: highlight and scroll to that extension's row.
+window.__focusExtension = (id) => {
+  extFocusId = (id || '').toLowerCase();
+  if (!extFocusId) return;
+  const jump = () => {
+    const el = document.querySelector('[data-ext-row-focus="1"]');
+    if (el) el.scrollIntoView({ block: 'center' });
+  };
+  setTimeout(jump, 250);
+  setTimeout(jump, 700);
+  // Drop the highlight after a few seconds so it does not linger on later visits.
+  setTimeout(() => { extFocusId = ''; try { refreshSettingsView(); } catch (e) {} }, 6000);
+};
 window.__setOverlay = (payload) => {
   OVERLAY = payload;
   const bd = document.getElementById('overlay-backdrop');
@@ -4430,8 +4447,11 @@ function renderSettingsHtml(data, inTab) {
           icon: 'squares',
           items: [
             sItem('Installed extensions', `${exts.length} extension${exts.length===1?'':'s'} installed`, 'installed extensions enable disable remove private',
-              exts.length ? exts.map(ext => `
-                <div class="s-row">
+              exts.length ? exts.map(ext => {
+                const ui = (STATE.extUi || []).find(u => u.id === ext.id) || {};
+                const focused = !!extFocusId && (ext.id.toLowerCase() === extFocusId || (ext.native_id || '').toLowerCase() === extFocusId);
+                return `
+                <div class="s-row" id="ext-row-${esc(ext.id)}" ${focused ? 'data-ext-row-focus="1" style="outline:2px solid #1a73e8;outline-offset:-2px;border-radius:10px"' : ''}>
                   <span class="s-row-ico">${ico('puzzle', 13)}</span>
                   <div class="s-row-main">
                     <div class="s-row-top">
@@ -4451,8 +4471,21 @@ function renderSettingsHtml(data, inTab) {
                       <button class="pill-btn" onclick="post({action:'retryExtension',id:'${esc(ext.id)}'})">Retry</button>
                     </div>` : (ext.enabled && !ext.native_id ? `
                     <div style="margin-top:6px;font-size:11.5px;color:var(--muted)">Activates when you open a web page</div>` : '')}
+                    ${ext.native_id ? `
+                    <div class="s-row-detail" style="font-family:ui-monospace,Consolas,monospace;font-size:11px;user-select:text">ID: ${esc(ext.native_id)}</div>` : ''}
+                    <div style="display:flex;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                        <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:'${esc(ext.id)}',allow:this.checked})"> Allow in private tabs
+                      </label>
+                    </div>
+                    ${ext.enabled && ext.native_id && (ui.popup || ui.options) ? `
+                    <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+                      ${ui.popup ? `<button class="pill-btn" onclick="post({action:'openExtPage',id:'${esc(ext.id)}',kind:'popup'})">Open popup page</button>` : ''}
+                      ${ui.options ? `<button class="pill-btn" onclick="post({action:'openExtPage',id:'${esc(ext.id)}',kind:'options'})">Options</button>` : ''}
+                    </div>` : ''}
                   </div>
-                </div>`).join('') : `
+                </div>`;
+              }).join('') : `
                 <div class="s-row"><div class="s-row-main">
                   <div class="s-row-title">No extensions installed yet</div>
                   <div class="s-row-detail">Remember: Sift's built-in Shield already blocks ads and video pre-rolls with zero extension overhead.</div>
@@ -4662,6 +4695,10 @@ window.__showPageContextMenu = (info, snapUrl) => {
     <button class="ctx-item" data-page-act="toggleReader"><span>${readerMode ? 'Exit Reading Mode' : 'Reading Mode'}</span><span class="ctx-key">Ctrl+Shift+R</span></button>
     <button class="ctx-item" data-page-act="hidePicker"><span>Hide Elements on Page…</span><span class="ctx-key">Ctrl+Shift+H</span></button>
     <button class="ctx-item" data-page-act="siteStyle"><span>Customize Page Look…</span></button>`;
+  if (STATE && STATE.extUi && STATE.extUi.length) {
+    html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="hideCtx();setTimeout(()=>post({action:'toggleExtMenu',x:${Math.round(x)},y:${Math.round(y)},w:0,h:0}),80)"><span>Extensions</span></button>`;
+  }
 
   openContextMenuAt(x, y, html, info);
 };
@@ -4829,6 +4866,13 @@ document.addEventListener('click', (e) => {
   if (tabEl) {
     if (e.altKey) { post({ action: 'splitWithTab', tabId: tabEl.dataset.tabId }); return; }
     post({ action: 'selectTab', tabId: tabEl.dataset.tabId });
+    return;
+  }
+
+  const extBtn = e.target.closest('[data-ext-menu]');
+  if (extBtn) {
+    const r = extBtn.getBoundingClientRect();
+    post({ action: 'toggleExtMenu', x: r.left, y: r.top, w: r.width, h: r.height });
     return;
   }
 

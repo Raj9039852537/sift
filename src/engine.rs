@@ -97,6 +97,8 @@ pub enum EngineEvent {
     DownloadFinished { url: String, path: Option<String>, success: bool },
     PageMessage { raw: String },
     ChromeIpc { raw: String },
+    /// Message from the extension flyout menu (a child webview opened from the toolbar).
+    ExtFlyoutIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },
     PreviewReady { purpose: PreviewPurpose, png_bytes: Vec<u8> },
     SuggestionsReady { seq: u64, items: Vec<String> },
