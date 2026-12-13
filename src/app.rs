@@ -2272,6 +2272,13 @@ impl App {
                 // recapture the backdrop and re-send the whole card on every press.
                 if self.overlay_mode.as_deref() != Some("switcher") {
                     self.open_overlay("switcher", "", false);
+                } else {
+                    // Ctrl+Tab is consumed by the accelerator hook, so chrome never sees it:
+                    // pass the step (Shift = backwards) to the switcher UI.
+                    let _ = self.chrome_wv.evaluate_script(&format!(
+                        "window.__switcherStep && window.__switcherStep({});",
+                        shift
+                    ));
                 }
             }
             (d, false, false)
@@ -3338,6 +3345,12 @@ impl App {
             "startHidePicker" => {
                 self.close_overlay();
                 self.handle_shortcut("h", true, false);
+            }
+            "copyText" => {
+                if let Some(t) = msg.get("text").and_then(|v| v.as_str()) {
+                    copy_to_clipboard(t);
+                    self.show_toast("Copied");
+                }
             }
             "restoreHidden" => {
                 if let (Some(host), Some(sel)) = (
@@ -4741,6 +4754,11 @@ impl App {
                             family: None,
                             shape: None,
                             date: Utc::now(),
+                            xpath: msg
+                                .get("xpath")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
                         };
                         let list = self.hidden.entry(h.clone()).or_default();
                         if !list.iter().any(|v| v.selector == veil.selector) {
@@ -4748,7 +4766,8 @@ impl App {
                         }
                         self.reapply_curtain_on_active(&h);
                         self.save_all();
-                        self.show_toast(&format!("Hid {label}"));
+                        let shown: String = sel.chars().take(90).collect();
+                        self.show_toast(&format!("Hid {label} - {shown}"));
                     }
                 }
             }

@@ -2036,6 +2036,11 @@ function afterSnapPaint(img, cb) {
   else if (img && img.getAttribute('src')) fire();
 }
 let ctrlHeld = false;
+let badgesDrawn = false;
+function typingInField() {
+  const a = document.activeElement;
+  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable);
+}
 let homePicked = -1;
 let homeSuggestions = [];
 let spacesDrawerOpen = false;
@@ -2912,6 +2917,8 @@ window.__setOverlay = (payload) => {
   if (!wasOpen) {
     snapAckSent = false;
     setTimeout(ackSnap, 350);
+    // The first Ctrl+Tab lands on the previous tab (index 0 is the current one).
+    if (payload.mode === 'switcher') switcherPicked = (payload.switcherTabs || []).length > 1 ? 1 : 0;
   }
   if (payload.backdropSnap && snap.getAttribute('src') !== payload.backdropSnap) {
     snap.src = payload.backdropSnap;
@@ -2919,6 +2926,15 @@ window.__setOverlay = (payload) => {
   }
   renderOverlay();
   if (!wasOpen && payload.backdropSnap) afterSnapPaint(snap, ackSnap);
+};
+
+// Ctrl+Tab / Ctrl+Shift+Tab while the switcher is open (the key never reaches the page itself).
+window.__switcherStep = (back) => {
+  if (!OVERLAY || OVERLAY.mode !== 'switcher') return;
+  const n = (OVERLAY.switcherTabs || []).length;
+  if (!n) return;
+  switcherPicked = (switcherPicked + (back ? n - 1 : 1)) % n;
+  renderOverlay();
 };
 
 window.__setOverlayBackdrop = (dataUrl) => {
@@ -3269,7 +3285,12 @@ function renderOverlay() {
             <div class="list-item" style="justify-content:space-between">
               <div style="min-width:0">
                 <div style="font-size:12.5px;font-weight:500">${esc(r.label)}</div>
-                <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.selector)}</div>
+                <div style="font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);word-break:break-all;user-select:text;margin-top:2px">CSS ${esc(r.selector)}</div>
+                ${r.xpath ? `<div style="font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);word-break:break-all;user-select:text">XPath ${esc(r.xpath)}</div>` : ''}
+                <div style="display:flex;gap:6px;margin-top:4px">
+                  <button class="pill-btn" data-t="${esc(r.selector)}" onclick="post({action:'copyText',text:this.dataset.t})">Copy CSS</button>
+                  ${r.xpath ? `<button class="pill-btn" data-t="${esc(r.xpath)}" onclick="post({action:'copyText',text:this.dataset.t})">Copy XPath</button>` : ''}
+                </div>
               </div>
               <button class="pill-btn" onclick="post({action:'restoreHidden',selector:'${esc(r.selector)}'})">Restore</button>
             </div>`).join('') : `<div style="padding:24px;text-align:center;color:var(--muted)">Nothing hidden on this site yet. Press Ctrl+Shift+H to pick any element to hide.</div>`}
@@ -5241,7 +5262,8 @@ window.__showAccountCard = (payload) => {
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Control') {
     ctrlHeld = true;
-    if (STATE && STATE.prefs.shows_tab_shortcuts) renderAll(STATE);
+    // Redrawing the UI would wipe a field being typed in (e.g. Ctrl+V into the extension box).
+    if (STATE && STATE.prefs.shows_tab_shortcuts && !typingInField()) { badgesDrawn = true; renderAll(STATE); }
   }
   if (e.key === 'Escape') {
     if (inlineRenamingTabId) { e.preventDefault(); inlineRenamingTabId = null; if (STATE) renderAll(STATE); return; }
@@ -5288,7 +5310,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Control') {
     ctrlHeld = false;
-    if (STATE && STATE.prefs.shows_tab_shortcuts) renderAll(STATE);
+    if (STATE && STATE.prefs.shows_tab_shortcuts && (badgesDrawn || !typingInField())) { badgesDrawn = false; renderAll(STATE); }
     if (OVERLAY && OVERLAY.mode === 'switcher') {
       const items = OVERLAY.switcherTabs || [];
       if (items[switcherPicked]) post({ action: 'selectTab', tabId: items[switcherPicked].id });

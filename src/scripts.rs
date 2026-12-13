@@ -379,7 +379,7 @@ if (!window.__officePrint) (function() {
 const CURTAIN_PICKER_JS: &str = r#"
 (function() {
   if (window.__officeVeil) return;
-  var frame = null, tag = null, banner = null, target = null, live = false, under = null, trail = [], all = false;
+  var frame = null, tag = null, banner = null, info = null, infoEl = null, infoAll = false, target = null, live = false, under = null, trail = [], all = false;
   function chrome() {
     if (frame) return frame;
     frame = document.createElement('div');
@@ -392,7 +392,43 @@ const CURTAIN_PICKER_JS: &str = r#"
     banner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#171717;color:#fff;font:500 12px/1 "Segoe UI",sans-serif;padding:7px 14px;border-radius:999px;box-shadow:0 4px 16px rgba(0,0,0,.22);pointer-events:none;display:none';
     banner.textContent = 'Click anything to hide · Alt+Click hides all similar · Up/Down for container · Esc to stop';
     document.documentElement.appendChild(banner);
+    info = document.createElement('div');
+    info.style.cssText = 'position:fixed;top:46px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(92vw,800px);background:rgba(23,23,23,.94);color:#e8e8e8;font:11px/1.45 ui-monospace,Consolas,monospace;padding:6px 11px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.22);pointer-events:none;display:none;white-space:pre-wrap;word-break:break-all';
+    document.documentElement.appendChild(info);
     return frame;
+  }
+  function xpathFor(el) {
+    if (el.id && steadyId(el.id)) {
+      var q = '//*[@id="' + el.id + '"]';
+      try {
+        if (document.evaluate('count(' + q + ')', document, null, XPathResult.NUMBER_TYPE, null).numberValue === 1) return q;
+      } catch (e) {}
+    }
+    var parts = [];
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      var tn = n.tagName.toLowerCase(), html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
+      var same = n.parentElement ? Array.prototype.filter.call(n.parentElement.children, function(c) { return c.tagName === n.tagName; }) : [n];
+      var seg = html ? tn : "*[name()='" + tn + "']";
+      if (same.length > 1) seg += '[' + (same.indexOf(n) + 1) + ']';
+      parts.unshift(seg);
+      if (n === document.documentElement) break;
+    }
+    return '/' + parts.join('/');
+  }
+  function showInfo(el) {
+    if (!info) return;
+    if (infoEl === el && infoAll === all && info.style.display === 'block') return;
+    infoEl = el; infoAll = all;
+    var txt;
+    if (all) {
+      var pat = pattern(el);
+      txt = 'CSS    ' + (pat || '(no stable class to match similar elements)');
+    } else {
+      var sel = selectorFor(el);
+      txt = 'CSS    ' + (sel ? sel.s : '(no unique selector)') + '\nXPath  ' + xpathFor(el);
+    }
+    info.textContent = txt;
+    info.style.display = 'block';
   }
   function clip(t, n) { return t.length > n ? t.slice(0, n) + '…' : t; }
   function name(el) {
@@ -449,6 +485,7 @@ const CURTAIN_PICKER_JS: &str = r#"
     box.style.width = r.width + 'px'; box.style.height = r.height + 'px';
     var n = all && pattern(el) ? document.querySelectorAll(pattern(el)).length : 0;
     tag.textContent = name(el) + (all ? (n > 1 ? ' · all ' + n + ' like it' : '') : '');
+    showInfo(el);
     tag.style.top = r.top >= 26 ? '-21px' : '3px';
     tag.style.left = Math.max(2, -r.left + 4) + 'px';
   }
@@ -482,16 +519,18 @@ const CURTAIN_PICKER_JS: &str = r#"
       }
     } else {
       var sel = selectorFor(el);
-      if (sel) post({ type: 'veilHide', selector: sel.s, print: sel.p || '', label: name(el) });
+      if (sel) post({ type: 'veilHide', selector: sel.s, print: sel.p || '', label: name(el), xpath: xpathFor(el) });
     }
     target = null; under = null; trail = [];
     if (frame) frame.style.display = 'none';
+    if (info) info.style.display = 'none';
   }
   function off() {
     if (!live) return;
     live = false; target = null; under = null; trail = [];
     if (frame) frame.style.display = 'none';
     if (banner) banner.style.display = 'none';
+    if (info) info.style.display = 'none';
     document.documentElement.style.cursor = '';
     document.removeEventListener('mousemove', onMove, true);
     document.removeEventListener('pointermove', onMove, true);

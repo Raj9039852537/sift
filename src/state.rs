@@ -286,6 +286,9 @@ pub struct Veil {
     pub family: Option<String>,
     pub shape: Option<VeilShape>,
     pub date: DateTime<Utc>,
+    /// XPath of the hidden element when it was picked (informational; the CSS selector is what hides it).
+    #[serde(default)]
+    pub xpath: Option<String>,
 }
 
 impl Veil {
@@ -826,6 +829,7 @@ mod tests {
             family: None,
             shape: None,
             date: Utc::now(),
+            xpath: None,
         };
         assert!(v.css_rule().contains("display: none !important"));
         let prefs = Preferences::default();
