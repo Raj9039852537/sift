@@ -59,8 +59,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetClassLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE,
+    GetAncestor, GetForegroundWindow, SetClassLongPtrW, SetWindowPos, GA_ROOT, GCLP_HBRBACKGROUND,
+    HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 use windows_core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use wry::{MemoryUsageLevel, WebView, WebViewExtWindows};
@@ -104,6 +104,8 @@ pub enum EngineEvent {
     /// Message from the extension flyout menu (a child webview opened from the toolbar).
     ExtFlyoutIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },
+    /// The Sift window became the foreground window again (e.g. after KeePass auto-type).
+    RefocusPage,
     PreviewReady { purpose: PreviewPurpose, png_bytes: Vec<u8> },
     SuggestionsReady { seq: u64, items: Vec<String> },
     RssFeedReady { folder_id: String, items: Vec<RssEntry> },
@@ -332,6 +334,9 @@ fn classify_accelerator(vk: u16, ctrl: bool, shift: bool, alt: bool) -> (bool, b
         // Notify Sift to dismiss Peek/Find/Overlay while still letting pages see Escape if needed
         return (true, false);
     }
+    if let Some(r) = crate::shortcuts::classify_override(vk, ctrl, shift, alt) {
+        return r;
+    }
     if (vk == VK_F11.0 || vk == VK_F12.0) && !ctrl && !shift && !alt {
         return (true, true);
     }
@@ -366,6 +371,35 @@ fn classify_accelerator(vk: u16, ctrl: bool, shift: bool, alt: bool) -> (bool, b
         }
     }
     (false, false)
+}
+
+/// Watches which top-level window is in front. When Sift becomes the foreground window again
+/// (after KeePass auto-type, Alt+Tab, a password-manager popup...) it asks the app to hand
+/// keyboard focus back to the page, because a child WebView2 does not always get it back.
+pub fn spawn_foreground_watch(hwnd: isize, proxy: tao::event_loop::EventLoopProxy<EngineEvent>) {
+    std::thread::spawn(move || {
+        let ours = HWND(hwnd as _);
+        let mut was_ours = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let now_ours = unsafe {
+                let fg = GetForegroundWindow();
+                fg == ours || (!fg.0.is_null() && GetAncestor(fg, GA_ROOT) == ours)
+            };
+            if now_ours && !was_ours {
+                // Re-assert a few times: the window can finish activating after the first event.
+                for delay in [0u64, 120, 280] {
+                    if delay > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    if proxy.send_event(EngineEvent::RefocusPage).is_err() {
+                        return;
+                    }
+                }
+            }
+            was_ours = now_ours;
+        }
+    });
 }
 
 /// Attaches a controller-level accelerator interceptor so `Ctrl+L/T/W/...`, `Ctrl+Tab`,

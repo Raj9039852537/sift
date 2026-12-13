@@ -19,6 +19,7 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
+use tao::platform::windows::WindowExtWindows;
 use crate::engine::{
     apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
@@ -130,6 +131,8 @@ struct App {
     preview_seq: u64,
     overlay_seq: u64,
     pending_previews: HashMap<u64, PendingPreview>,
+    /// Command id whose new shortcut is being captured in Settings.
+    shortcut_capture: Option<String>,
 
     suggest_seq: u64,
     pending_suggest_target: HashMap<u64, String>,
@@ -1691,6 +1694,7 @@ impl App {
 
     fn select_tab(&mut self, tab_id: &str) {
         self.close_ext_flyout();
+        self.end_shortcut_capture();
         if let Some(prev_aid) = self.active_tab_id() {
             if prev_aid != tab_id {
                 let prev_playing = self
@@ -2040,6 +2044,9 @@ impl App {
             "morphOmniInitialText": self.overlay_initial_text,
             "internal": internal,
             "extUi": self.ext_ui,
+            "shortcuts": crate::shortcuts::describe(&self.prefs.shortcuts),
+            "shortcutCapture": self.shortcut_capture,
+            "portable": store::is_portable(),
             "extMenuOpen": self.ext_flyout_kind.as_deref() == Some("menu"),
         });
         let _ = self
@@ -2205,16 +2212,20 @@ impl App {
             self.handle_escape();
             return;
         }
+        if self.shortcut_capture.is_some() {
+            self.handle_shortcut_capture(vk, ctrl, shift, alt);
+            return;
+        }
+        match crate::shortcuts::lookup(vk, ctrl, shift, alt) {
+            crate::shortcuts::Lookup::Command { key, shift: s, alt: a } => {
+                self.handle_shortcut(key, s, a);
+                return;
+            }
+            crate::shortcuts::Lookup::Released => return,
+            crate::shortcuts::Lookup::None => {}
+        }
         if vk == 0x7A && !ctrl && !shift && !alt {
-            // F11 Fullscreen
-            self.fullscreen = !self.fullscreen;
-            self.main_window.set_fullscreen(if self.fullscreen {
-                Some(tao::window::Fullscreen::Borderless(None))
-            } else {
-                None
-            });
-            self.layout_webviews();
-            self.push_chrome_state();
+            self.handle_shortcut("fullscreen", false, false);
             return;
         }
         if vk == 0x74 && !alt {
@@ -2252,6 +2263,88 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Gives keyboard focus back to whatever should have it after the window is re-activated.
+    fn refocus_page(&mut self) {
+        if self.ext_flyout_kind.is_some() {
+            return;
+        }
+        let chrome_owns = self.overlay_mode.is_some()
+            || self.page_ctx_open
+            || self.morph_omni_open
+            || self.find_open;
+        if chrome_owns {
+            let _ = self.chrome_wv.focus();
+            return;
+        }
+        if let Some(pwv) = &self.peek_wv {
+            let _ = pwv.focus();
+            return;
+        }
+        if let Some(aid) = self.active_tab_id() {
+            if let Some(wv) = self.tab_wvs.get(&aid) {
+                // MoveFocus(PROGRAMMATIC) restores the element that had focus in the page.
+                let _ = wv.focus();
+                return;
+            }
+        }
+        let _ = self.chrome_wv.focus();
+    }
+
+    fn handle_shortcut_capture(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) {
+        let Some(id) = self.shortcut_capture.clone() else { return };
+        if vk == 0x1B && !ctrl && !shift && !alt {
+            self.end_shortcut_capture();
+            return;
+        }
+        if (vk == 0x08 || vk == 0x2E) && !ctrl && !shift && !alt {
+            self.prefs.shortcuts.insert(id, String::new());
+            self.finish_shortcut_change();
+            return;
+        }
+        if crate::shortcuts::is_modifier_vk(vk) {
+            return;
+        }
+        let combo = crate::shortcuts::Combo { vk, ctrl, shift, alt };
+        if let Err(why) = crate::shortcuts::check_binding(combo) {
+            self.show_toast(why);
+            return;
+        }
+        if let Some(other) = crate::shortcuts::conflict(combo, &id, &self.prefs.shortcuts) {
+            let msg = format!(
+                "{} is already used by \"{}\"",
+                crate::shortcuts::format_combo(combo),
+                other
+            );
+            self.show_toast(&msg);
+            return;
+        }
+        let text = crate::shortcuts::format_combo(combo);
+        let is_default = crate::shortcuts::command(&id)
+            .map(|c| c.defaults.len() == 1 && c.defaults[0] == text)
+            .unwrap_or(false);
+        if is_default {
+            self.prefs.shortcuts.remove(&id);
+        } else {
+            self.prefs.shortcuts.insert(id, text);
+        }
+        self.finish_shortcut_change();
+    }
+
+    fn end_shortcut_capture(&mut self) {
+        if self.shortcut_capture.take().is_some() {
+            crate::shortcuts::set_capturing(false);
+            self.push_chrome_state();
+        }
+    }
+
+    fn finish_shortcut_change(&mut self) {
+        self.shortcut_capture = None;
+        crate::shortcuts::set_capturing(false);
+        crate::shortcuts::rebuild(&self.prefs.shortcuts);
+        self.save_all();
+        self.push_chrome_state();
     }
 
     fn handle_escape(&mut self) {
@@ -2391,6 +2484,16 @@ impl App {
 
     fn handle_shortcut(&mut self, key: &str, shift: bool, alt: bool) {
         match (key, shift, alt) {
+            ("fullscreen", _, _) => {
+                self.fullscreen = !self.fullscreen;
+                self.main_window.set_fullscreen(if self.fullscreen {
+                    Some(tao::window::Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+                self.layout_webviews();
+                self.push_chrome_state();
+            }
             ("l", false, false) => {
                 let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
                 self.open_morph_omni(&url, false);
@@ -2771,6 +2874,25 @@ impl App {
                     ));
                 }
                 self.open_internal_tab(url);
+            }
+            "captureShortcut" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if crate::shortcuts::command(id).is_some() {
+                    self.shortcut_capture = Some(id.to_string());
+                    crate::shortcuts::set_capturing(true);
+                    let _ = self.chrome_wv.focus();
+                    self.push_chrome_state();
+                }
+            }
+            "cancelShortcutCapture" => self.end_shortcut_capture(),
+            "resetShortcut" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                self.prefs.shortcuts.remove(id);
+                self.finish_shortcut_change();
+            }
+            "resetAllShortcuts" => {
+                self.prefs.shortcuts.clear();
+                self.finish_shortcut_change();
             }
             "toggleSiteStrip" => {
                 self.site_strip_open = !self.site_strip_open;
@@ -6094,6 +6216,9 @@ pub fn run(initial_url: Option<String>) {
         None
     };
 
+    crate::shortcuts::rebuild(&prefs.shortcuts);
+    crate::engine::spawn_foreground_watch(main_window.hwnd() as isize, proxy.clone());
+
     let proxy_timer = proxy.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(15));
@@ -6155,6 +6280,7 @@ pub fn run(initial_url: Option<String>) {
         preview_seq: 0,
         overlay_seq: 0,
         pending_previews: HashMap::new(),
+        shortcut_capture: None,
         suggest_seq: 0,
         pending_suggest_target: HashMap::new(),
         last_local_suggestions: HashMap::new(),
@@ -6213,6 +6339,7 @@ pub fn run(initial_url: Option<String>) {
                     }
                 }
                 EngineEvent::ExtFlyoutIpc { raw } => app.handle_ext_flyout_ipc(&raw),
+                EngineEvent::RefocusPage => app.refocus_page(),
                 EngineEvent::FilterListsFetched { done } => app.on_filter_lists_fetched(done),
                 EngineEvent::FilterListsBuilt { engine, counts } => app.on_filter_lists_built(engine, counts),
                 EngineEvent::PageMessage { raw } => app.handle_page_message(&raw),

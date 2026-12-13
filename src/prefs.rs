@@ -397,6 +397,8 @@ pub struct Preferences {
     pub custom_filters: String,
     /// Subscribed filter lists (EasyList-style). Presets are listed but start disabled.
     pub filter_lists: Vec<FilterListSub>,
+    /// Shortcut overrides: command id -> combo such as "Ctrl+Alt+T" (empty string = unbound).
+    pub shortcuts: std::collections::HashMap<String, String>,
     pub paused_shield_hosts: Vec<String>,
     pub dusk_paused_everywhere: bool,
     pub dusk_sites: std::collections::HashMap<String, bool>,
@@ -564,6 +566,7 @@ impl Default for Preferences {
             shielded: true,
             custom_filters: String::new(),
             filter_lists: default_filter_lists(),
+            shortcuts: std::collections::HashMap::new(),
             paused_shield_hosts: Vec::new(),
             dusk_paused_everywhere: false,
             dusk_sites: std::collections::HashMap::new(),

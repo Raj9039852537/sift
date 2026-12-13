@@ -3848,6 +3848,31 @@ function filterListStatus(l) {
   return `<span style="color:var(--muted)">${Number(l.rules || 0).toLocaleString()} rules${when}</span>`;
 }
 
+function shortcutItems() {
+  const rows = (STATE && STATE.shortcuts) || [];
+  const cap = STATE && STATE.shortcutCapture;
+  const items = rows.map((r) => {
+    const capturing = cap === r.id;
+    const combos = r.combos.length
+      ? r.combos.map((c) => `<span class="sug-key">${esc(c)}</span>`).join(' ')
+      : '<span style="color:var(--muted);font-size:12px">Not set</span>';
+    const right = capturing
+      ? `<span style="color:var(--muted);font-size:12px">Press the new shortcut... Esc cancels, Backspace removes</span>
+         <button class="pill-btn" onclick="post({action:'cancelShortcutCapture'})">Cancel</button>`
+      : `${combos}
+         <button class="pill-btn" onclick="post({action:'captureShortcut',id:'${r.id}'})">Change</button>
+         ${r.custom ? `<button class="pill-btn" onclick="post({action:'resetShortcut',id:'${r.id}'})">Reset</button>` : ''}`;
+    return sItem(r.label, r.combos.join(' '), `shortcut keyboard hotkey ${r.label} ${r.combos.join(' ')}`,
+      `<div class="s-row"><div class="s-row-main"><div class="s-row-top"><span class="s-row-title">${esc(r.label)}</span>
+        <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${right}</span></div></div></div>`);
+  });
+  items.push(sItem('Reset all shortcuts', 'Restore every shortcut to its default', 'shortcut reset default all',
+    `<div class="s-row"><div class="s-row-main"><div class="s-row-top"><span class="s-row-title">Reset all shortcuts</span>
+      <button class="pill-btn" onclick="post({action:'resetAllShortcuts'})">Reset all</button></div>
+      <div class="s-row-detail">Fixed keys: Esc, Ctrl+1..9, Ctrl+/. Tooltips elsewhere still show the default keys.</div></div></div>`));
+  return items;
+}
+
 function filterListsHtml(p) {
   const rows = (p.filter_lists || []).map(l => `
     <div style="display:flex;align-items:flex-start;gap:10px;padding:8px 0;border-top:1px solid var(--hairline)">
@@ -4636,18 +4661,7 @@ function renderSettingsHtml(data, inTab) {
         {
           title: 'Shortcuts',
           icon: 'command',
-          items: [
-            ['Address bar', 'Ctrl+L'], ['New tab', 'Ctrl+T'], ['Close tab', 'Ctrl+W'],
-            ['Reopen closed tab', 'Ctrl+Shift+T'], ['New private tab', 'Ctrl+Shift+N'],
-            ['Toggle sidebar', 'Ctrl+S'], ['Reading mode', 'Ctrl+Shift+R'],
-            ['Picture-in-Picture', 'Ctrl+Shift+P'], ['Capture page image', 'Ctrl+Shift+S'],
-            ['Hide page elements', 'Ctrl+Shift+H'], ['View hidden elements', 'Ctrl+Shift+U'],
-            ['Copy clean URL', 'Ctrl+Shift+C'], ['Toggle Dark (Dusk)', 'Ctrl+Shift+D'],
-            ['Split current page', 'Ctrl+Alt+N'], ['Tab switcher', 'Ctrl+Tab'],
-            ['Find on page', 'Ctrl+F'], ['Bookmarks', 'Ctrl+Shift+O'],
-            ['History', 'Ctrl+Y'], ['Downloads', 'Ctrl+Shift+J'], ['Settings', 'Ctrl+,'],
-          ].map(([n, k]) => sItem(n, k, `shortcut keyboard hotkey ${n} ${k}`,
-            `<div class="s-row"><div class="s-row-main"><div class="s-row-top"><span class="s-row-title">${n}</span><span class="sug-key">${k}</span></div></div></div>`))
+          items: shortcutItems()
         }
       ]
     },
@@ -4677,7 +4691,7 @@ function renderSettingsHtml(data, inTab) {
               </div></div></div>`),
             sItem('Data folder', esc(src.dataDir || ''), 'data folder storage open location',
               `<div class="s-row"><div class="s-row-main"><div class="s-row-top">
-                <div><div class="s-row-title">Data folder</div><div class="s-row-detail">${esc(src.dataDir || '')}</div></div>
+                <div><div class="s-row-title">Data folder${STATE && STATE.portable ? ' (portable mode)' : ''}</div><div class="s-row-detail">${esc(src.dataDir || '')}</div></div>
                 <button class="pill-btn" onclick="post({action:'openDataDir'})">Open Folder</button>
               </div></div></div>`),
           ]

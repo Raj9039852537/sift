@@ -7,6 +7,7 @@ mod filterlist;
 mod prefs;
 mod scripts;
 mod shield;
+mod shortcuts;
 mod state;
 mod store;
 mod ui;

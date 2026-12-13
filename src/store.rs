@@ -7,17 +7,38 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows_core::PCWSTR;
 
-/// Returns Sift's local data directory (`%LOCALAPPDATA%\Sift`, or `SIFT_DATA_DIR` if set).
+/// Directory holding the running executable.
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+/// True when a file named `portable.txt` sits next to the executable.
+pub fn is_portable() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| exe_dir().is_some_and(|d| d.join("portable.txt").is_file()))
+}
+
+/// Returns Sift's data directory. Precedence: `<exe dir>\data` when `portable.txt` is next to
+/// the executable, then `SIFT_DATA_DIR`, then `%LOCALAPPDATA%\Sift`.
 pub fn data_dir() -> PathBuf {
-    let dir = if let Ok(custom) = std::env::var("SIFT_DATA_DIR") {
-        PathBuf::from(custom)
-    } else {
-        let base = std::env::var("LOCALAPPDATA")
-            .or_else(|_| std::env::var("APPDATA"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("Sift")
-    };
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR
+        .get_or_init(|| {
+            if is_portable() {
+                if let Some(d) = exe_dir() {
+                    return d.join("data");
+                }
+            }
+            if let Ok(custom) = std::env::var("SIFT_DATA_DIR") {
+                return PathBuf::from(custom);
+            }
+            let base = std::env::var("LOCALAPPDATA")
+                .or_else(|_| std::env::var("APPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            base.join("Sift")
+        })
+        .clone();
     let _ = fs::create_dir_all(&dir);
     dir
 }
