@@ -113,6 +113,9 @@ struct App {
     find_open: bool,
     find_count: usize,
     page_ctx_open: bool,
+    /// True once chrome has painted the snapshot that stands in for the native page views;
+    /// they are only hidden after that, so no blank frame shows between the two.
+    snap_painted: bool,
     pending_page_ctx: Option<Value>,
     pending_credential: Option<(String, String, String)>,
     active_autofill_items: Vec<Value>,
@@ -494,8 +497,8 @@ impl App {
         }
 
         // Hide all child page webviews whenever unified chrome overlay, page context menu, Peek, or Morph Omnibox backdrop hides them
-        let chrome_covers_stage = self.overlay_mode.is_some()
-            || self.page_ctx_open
+        let chrome_covers_stage = ((self.overlay_mode.is_some() || self.page_ctx_open)
+            && self.snap_painted)
             || self.peek_wv.is_some()
             || (self.morph_omni_open && self.morph_snap_ready);
 
@@ -1654,6 +1657,9 @@ impl App {
         target_tab_id: Option<String>,
     ) {
         self.close_ext_flyout();
+        if self.overlay_mode.is_none() && !self.page_ctx_open {
+            self.snap_painted = false;
+        }
         self.page_ctx_open = false;
         self.overlay_mode = Some(mode.to_string());
         self.overlay_initial_text = initial_text.to_string();
@@ -1681,8 +1687,9 @@ impl App {
         self.overlay_mode = None;
         self.overlay_target_tab_id = None;
         self.overlay_backdrop_snap = None;
-        self.push_overlay_state();
+        // Show the page again first; chrome keeps the snapshot up briefly so there is no gap.
         self.layout_webviews();
+        self.push_overlay_state();
         if let Some(pwv) = &self.peek_wv {
             let _ = pwv.focus();
             return;
@@ -2260,7 +2267,13 @@ impl App {
             ("-", false, false) => self.step_zoom(-0.1),
             ("0", false, false) => self.set_active_zoom(1.0),
             ("i", true, true) => {}
-            ("ctrl_tab", _, _) => self.open_overlay("switcher", "", false),
+            ("ctrl_tab", _, _) => {
+                // Already open: the page script moves the highlight; re-opening would
+                // recapture the backdrop and re-send the whole card on every press.
+                if self.overlay_mode.as_deref() != Some("switcher") {
+                    self.open_overlay("switcher", "", false);
+                }
+            }
             (d, false, false)
                 if d.len() == 1 && ('1'..='9').contains(&d.chars().next().unwrap()) =>
             {
@@ -2523,6 +2536,12 @@ impl App {
             "closePageCtx" => {
                 self.page_ctx_open = false;
                 self.layout_webviews();
+            }
+            "snapPainted" => {
+                if !self.snap_painted {
+                    self.snap_painted = true;
+                    self.layout_webviews();
+                }
             }
             "pageContextAction" => {
                 self.page_ctx_open = false;
@@ -5793,6 +5812,7 @@ pub fn run(initial_url: Option<String>) {
         find_open: false,
         find_count: 0,
         page_ctx_open: false,
+        snap_painted: true,
         pending_page_ctx: None,
         pending_credential: None,
         active_autofill_items: Vec::new(),
@@ -5879,6 +5899,9 @@ pub fn run(initial_url: Option<String>) {
                             }
                             Some(PendingPreview::PageContextMenu) => {
                                 if let Some(info) = app.pending_page_ctx.take() {
+                                    if !app.page_ctx_open && app.overlay_mode.is_none() {
+                                        app.snap_painted = false;
+                                    }
                                     app.page_ctx_open = true;
                                     let snap_lit = serde_json::to_string(&data_url)
                                         .unwrap_or_else(|_| "\"\"".into());

@@ -2014,6 +2014,27 @@ const SPACE_DOTS   = ['#737885',     '#4285f4', '#33a873', '#f59e33', '#e65466',
 
 let STATE = null;
 let OVERLAY = null;
+let overlayClearTimer = null;
+let snapClearTimer = null;
+let snapAckSent = true;
+// Tell Rust the snapshot is on screen, so it may hide the native page views behind it.
+function ackSnap() {
+  if (snapAckSent) return;
+  snapAckSent = true;
+  post({ action: 'snapPainted' });
+}
+// Calls cb after `img` has decoded and been painted (or after 350ms, so Rust is never left waiting).
+function afterSnapPaint(img, cb) {
+  let done = false;
+  const fire = () => {
+    if (done) return;
+    done = true;
+    requestAnimationFrame(() => requestAnimationFrame(cb));
+  };
+  setTimeout(fire, 350);
+  if (img && img.getAttribute('src') && img.decode) img.decode().then(fire, fire);
+  else if (img && img.getAttribute('src')) fire();
+}
 let ctrlHeld = false;
 let homePicked = -1;
 let homeSuggestions = [];
@@ -2868,26 +2889,50 @@ window.__focusExtension = (id) => {
   setTimeout(() => { extFocusId = ''; try { refreshSettingsView(); } catch (e) {} }, 6000);
 };
 window.__setOverlay = (payload) => {
+  const wasOpen = !!(OVERLAY && OVERLAY.mode);
   OVERLAY = payload;
   const bd = document.getElementById('overlay-backdrop');
   const snap = document.getElementById('overlay-snap');
   if (!payload || !payload.mode) {
-    bd.className = '';
+    // Card goes away at once; the snapshot lingers a moment so the page view can come back
+    // underneath it without a blank frame.
     document.getElementById('overlay-host').innerHTML = '';
-    snap.classList.remove('has-img');
-    snap.removeAttribute('src');
+    bd.style.pointerEvents = 'none';
+    clearTimeout(overlayClearTimer);
+    overlayClearTimer = setTimeout(() => {
+      bd.className = '';
+      bd.style.pointerEvents = '';
+      snap.classList.remove('has-img');
+      snap.removeAttribute('src');
+    }, 160);
     return;
   }
-  if (payload.backdropSnap) {
+  clearTimeout(overlayClearTimer);
+  bd.style.pointerEvents = '';
+  if (!wasOpen) {
+    snapAckSent = false;
+    setTimeout(ackSnap, 350);
+  }
+  if (payload.backdropSnap && snap.getAttribute('src') !== payload.backdropSnap) {
     snap.src = payload.backdropSnap;
     snap.classList.add('has-img');
   }
   renderOverlay();
+  if (!wasOpen && payload.backdropSnap) afterSnapPaint(snap, ackSnap);
 };
 
 window.__setOverlayBackdrop = (dataUrl) => {
+  if (!dataUrl) return;
   const snap = document.getElementById('overlay-snap');
-  if (dataUrl) { snap.src = dataUrl; snap.classList.add('has-img'); }
+  const im = new Image();
+  im.src = dataUrl;
+  const swap = () => {
+    if (snap.getAttribute('src') !== dataUrl) snap.src = dataUrl;
+    snap.classList.add('has-img');
+    requestAnimationFrame(() => requestAnimationFrame(ackSnap));
+  };
+  // Decode off-screen first so the visible image is never swapped for an unready one.
+  (im.decode ? im.decode() : Promise.resolve()).then(swap, swap);
 };
 
 window.__setOverlaySuggestions = (list) => {
@@ -3180,8 +3225,18 @@ function renderOverlay() {
   if (m === 'switcher') {
     const items = OVERLAY.switcherTabs || [];
     if (switcherPicked >= items.length) switcherPicked = 0;
+    // Ctrl+Tab only moves the highlight; rebuilding the card would replay its pop-in animation
+    // and re-decode every thumbnail, which is what made the switcher flicker.
+    const sig = items.map(t => t.id + '|' + (t.title || '') + '|' + (t.url || '') + '|' + (t.preview ? t.preview.length : 0)).join('~');
+    const prev = host.querySelector('.switcher-card');
+    if (prev && prev.dataset.sig === sig) {
+      prev.querySelectorAll('.sw-tile').forEach((el, i) => el.classList.toggle('picked', i === switcherPicked));
+      const pk = prev.querySelector('.sw-tile.picked');
+      if (pk && pk.scrollIntoView) pk.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     host.innerHTML = `
-      <div class="switcher-card" onclick="event.stopPropagation()">
+      <div class="switcher-card" data-sig="${esc(sig)}" ${prev ? 'style="animation:none"' : ''} onclick="event.stopPropagation()">
         <div class="pop-head">
           <span style="font-weight:600;font-size:13.5px">Recent Tabs</span>
           <span style="font-size:11.5px;color:var(--muted)">Click or press Enter to switch · Esc to cancel</span>
@@ -4654,10 +4709,13 @@ function openContextMenuAt(x, y, itemsHtml, payload) {
 }
 
 window.__showPageContextMenu = (info, snapUrl) => {
+  clearTimeout(snapClearTimer);
   if (snapUrl) {
     const cs = document.getElementById('card-snap');
     cs.src = snapUrl;
     cs.style.display = 'block';
+    snapAckSent = false;
+    afterSnapPaint(cs, ackSnap);
   }
   const { x, y, href, mediaSrc, mediaKind, selection, isEditable, canBack, canForward, readerMode } = info;
   const escAttr = (v) => esc(v || '');
@@ -4773,7 +4831,13 @@ function hideCtx() {
   const wasPage = ctxPayload && ctxPayload.kind === undefined && menu.classList.contains('shown');
   menu.classList.remove('shown');
   const cs = document.getElementById('card-snap');
-  if (cs) { cs.style.display = 'none'; cs.removeAttribute('src'); }
+  if (cs) {
+    clearTimeout(snapClearTimer);
+    const clearSnap = () => { cs.style.display = 'none'; cs.removeAttribute('src'); };
+    // Keep the snapshot up briefly after a page menu closes, while the page view comes back.
+    if (wasPage) snapClearTimer = setTimeout(clearSnap, 160);
+    else clearSnap();
+  }
   if (wasPage) post({ action: 'closePageCtx' });
 }
 
