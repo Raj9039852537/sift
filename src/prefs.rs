@@ -226,6 +226,49 @@ pub struct SiteKeyword {
 
 pub const CURRENT_ONBOARD_REV: u32 = 3;
 
+/// One subscribed filter list: a downloaded URL or a local file.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FilterListSub {
+    pub id: String,
+    pub name: String,
+    /// http(s) address; empty for local-file lists.
+    pub url: String,
+    /// Local file path; empty for downloaded lists.
+    pub file: String,
+    pub enabled: bool,
+    /// Part of the built-in catalogue (can be switched off but not removed).
+    pub builtin: bool,
+    /// Unix seconds of the last successful download / load.
+    pub updated: i64,
+    pub rules: usize,
+    pub error: String,
+    pub busy: bool,
+}
+
+/// Well-known public lists offered in settings. All start disabled.
+pub fn default_filter_lists() -> Vec<FilterListSub> {
+    const CATALOG: &[(&str, &str, &str)] = &[
+        ("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt"),
+        ("easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt"),
+        ("ublock-filters", "uBlock filters", "https://ublockorigin.github.io/uAssets/filters/filters.txt"),
+        ("ublock-privacy", "uBlock privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.txt"),
+        ("ublock-badware", "uBlock badware risks", "https://ublockorigin.github.io/uAssets/filters/badware.txt"),
+        ("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/ublock/filters/2.txt"),
+        ("fanboy-annoyance", "Fanboy Annoyances", "https://secure.fanboy.co.za/fanboy-annoyance.txt"),
+    ];
+    CATALOG
+        .iter()
+        .map(|(id, name, url)| FilterListSub {
+            id: (*id).into(),
+            name: (*name).into(),
+            url: (*url).into(),
+            builtin: true,
+            ..Default::default()
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -352,6 +395,8 @@ pub struct Preferences {
     // Privacy
     pub shielded: bool,
     pub custom_filters: String,
+    /// Subscribed filter lists (EasyList-style). Presets are listed but start disabled.
+    pub filter_lists: Vec<FilterListSub>,
     pub paused_shield_hosts: Vec<String>,
     pub dusk_paused_everywhere: bool,
     pub dusk_sites: std::collections::HashMap<String, bool>,
@@ -518,6 +563,7 @@ impl Default for Preferences {
 
             shielded: true,
             custom_filters: String::new(),
+            filter_lists: default_filter_lists(),
             paused_shield_hosts: Vec::new(),
             dusk_paused_everywhere: false,
             dusk_sites: std::collections::HashMap::new(),

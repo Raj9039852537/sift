@@ -100,6 +100,8 @@ struct App {
     /// Toolbar button rect (x, y, w, h) in logical px that the flyout hangs from.
     ext_flyout_anchor: (f64, f64, f64, f64),
     ext_flyout_size: (f64, f64),
+    /// Compiled subscribed filter lists (shared with the request filter).
+    list_engine: Arc<crate::filterlist::ListEngine>,
 
     closed_tabs: Vec<ClosedTab>,
     recent_tab_ids: Vec<String>,
@@ -248,6 +250,268 @@ impl App {
         store::save_vault("cards.bin", &self.cards);
     }
 
+    // ---- subscribed filter lists -------------------------------------------------
+
+    fn filter_list_cache(id: &str) -> std::path::PathBuf {
+        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        store::data_dir().join("filterlists").join(format!("{safe}.txt"))
+    }
+
+    /// Downloads the given lists on a worker thread, then reports back.
+    fn fetch_filter_lists(&mut self, ids: Vec<String>) {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for l in &mut self.prefs.filter_lists {
+            if ids.contains(&l.id) && !l.url.is_empty() {
+                l.busy = true;
+                l.error.clear();
+                jobs.push((l.id.clone(), l.url.clone()));
+            }
+        }
+        if jobs.is_empty() {
+            self.build_filter_lists();
+            return;
+        }
+        self.push_chrome_state();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let mut done = Vec::new();
+            for (id, url) in jobs {
+                let res = crate::engine::fetch_http_bytes(&url, 24 * 1024 * 1024).and_then(|bytes| {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let head: String = text.chars().take(400).collect::<String>().to_ascii_lowercase();
+                    if text.len() < 64 || head.contains("<html") || head.contains("<!doctype") {
+                        return Err("The address did not return a filter list".to_string());
+                    }
+                    let path = Self::filter_list_cache(&id);
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    std::fs::write(&path, text).map_err(|e| e.to_string())
+                });
+                done.push((id, res.err().unwrap_or_default()));
+            }
+            let _ = proxy.send_event(EngineEvent::FilterListsFetched { done });
+        });
+    }
+
+    /// Re-downloads enabled lists that are missing or older than four days.
+    fn refresh_stale_filter_lists(&mut self) {
+        let now = Utc::now().timestamp();
+        let ids: Vec<String> = self
+            .prefs
+            .filter_lists
+            .iter()
+            .filter(|l| {
+                l.enabled
+                    && !l.url.is_empty()
+                    && (now - l.updated > 4 * 86_400 || !Self::filter_list_cache(&l.id).exists())
+            })
+            .map(|l| l.id.clone())
+            .collect();
+        if !ids.is_empty() {
+            self.fetch_filter_lists(ids);
+        }
+    }
+
+    /// Compiles every enabled list on a worker thread and swaps the result in.
+    fn build_filter_lists(&mut self) {
+        let jobs: Vec<(String, std::path::PathBuf)> = self
+            .prefs
+            .filter_lists
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| {
+                let path = if l.file.is_empty() {
+                    Self::filter_list_cache(&l.id)
+                } else {
+                    std::path::PathBuf::from(&l.file)
+                };
+                (l.id.clone(), path)
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.list_engine = Arc::new(crate::filterlist::ListEngine::new());
+            self.sync_filter_context();
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let mut engine = crate::filterlist::ListEngine::new();
+            let mut counts = Vec::new();
+            for (id, path) in jobs {
+                let n = match std::fs::read(&path) {
+                    Ok(bytes) => engine.add_list(&String::from_utf8_lossy(&bytes)),
+                    Err(_) => 0,
+                };
+                counts.push((id, n));
+            }
+            let _ = proxy.send_event(EngineEvent::FilterListsBuilt { engine: Arc::new(engine), counts });
+        });
+    }
+
+    fn on_filter_lists_fetched(&mut self, done: Vec<(String, String)>) {
+        let now = Utc::now().timestamp();
+        for (id, err) in done {
+            if let Some(l) = self.prefs.filter_lists.iter_mut().find(|l| l.id == id) {
+                l.busy = false;
+                if err.is_empty() {
+                    l.updated = now;
+                    l.error.clear();
+                } else {
+                    l.error = err;
+                }
+            }
+        }
+        self.save_all();
+        self.build_filter_lists();
+        self.push_chrome_state();
+    }
+
+    fn on_filter_lists_built(&mut self, engine: Arc<crate::filterlist::ListEngine>, counts: Vec<(String, usize)>) {
+        for (id, n) in counts {
+            if let Some(l) = self.prefs.filter_lists.iter_mut().find(|l| l.id == id) {
+                l.rules = n;
+                if n == 0 && l.error.is_empty() {
+                    let missing = if l.file.is_empty() {
+                        !Self::filter_list_cache(&l.id).exists()
+                    } else {
+                        !Path::new(&l.file).exists()
+                    };
+                    if missing {
+                        l.error = "List file not found - use Update".into();
+                    }
+                }
+            }
+        }
+        self.list_engine = engine;
+        self.sync_filter_context();
+        self.save_all();
+        self.push_chrome_state();
+    }
+
+    /// Re-sends the cosmetic CSS for the page a tab has just finished loading, because the
+    /// script injected at webview creation only knows the host the tab started on.
+    fn refresh_shield_css(&self, tab_id: &str) {
+        let Some(t) = self.session.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if t.is_internal() || t.is_blank() {
+            return;
+        }
+        let css = match self.filter_ctx.read() {
+            Ok(c) => c.shield.cosmetic_css_for(t.host().as_deref()),
+            Err(_) => return,
+        };
+        if let (Some(wv), Ok(lit)) = (self.tab_wvs.get(tab_id), serde_json::to_string(&css)) {
+            let _ = wv.evaluate_script(&format!(
+                "window.__officeSheet && window.__officeSheet('office-shield', {lit});"
+            ));
+        }
+    }
+
+    fn handle_filter_list_action(&mut self, action: &str, msg: &Value) {
+        let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match action {
+            "filterListToggle" => {
+                let on = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut need_fetch = false;
+                if let Some(l) = self.prefs.filter_lists.iter_mut().find(|l| l.id == id) {
+                    l.enabled = on;
+                    need_fetch = on && !l.url.is_empty() && !Self::filter_list_cache(&l.id).exists();
+                }
+                if need_fetch {
+                    self.fetch_filter_lists(vec![id]);
+                } else {
+                    self.build_filter_lists();
+                }
+            }
+            "filterListAddUrl" => {
+                let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let ok = url::Url::parse(&url).map(|u| matches!(u.scheme(), "http" | "https")).unwrap_or(false);
+                if !ok {
+                    self.show_toast("Enter a full http(s) address for the list");
+                    return;
+                }
+                if self.prefs.filter_lists.iter().any(|l| l.url == url) {
+                    self.show_toast("That list is already added");
+                    return;
+                }
+                let host = url::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "Custom list".into());
+                let name = msg
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or(host);
+                let new_id = format!("custom-{}", Utc::now().timestamp_millis());
+                self.prefs.filter_lists.push(crate::prefs::FilterListSub {
+                    id: new_id.clone(),
+                    name,
+                    url,
+                    enabled: true,
+                    ..Default::default()
+                });
+                self.fetch_filter_lists(vec![new_id]);
+            }
+            "filterListAddFile" => {
+                let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Filter lists", &["txt", "list", "adblock"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                let file = p.to_string_lossy().to_string();
+                if self.prefs.filter_lists.iter().any(|l| l.file == file) {
+                    self.show_toast("That file is already added");
+                    return;
+                }
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Local list".into());
+                self.prefs.filter_lists.push(crate::prefs::FilterListSub {
+                    id: format!("file-{}", Utc::now().timestamp_millis()),
+                    name,
+                    file,
+                    enabled: true,
+                    updated: Utc::now().timestamp(),
+                    ..Default::default()
+                });
+                self.build_filter_lists();
+            }
+            "filterListRemove" => {
+                if let Some(pos) = self.prefs.filter_lists.iter().position(|l| l.id == id && !l.builtin) {
+                    let removed = self.prefs.filter_lists.remove(pos);
+                    if removed.file.is_empty() {
+                        let _ = std::fs::remove_file(Self::filter_list_cache(&removed.id));
+                    }
+                    self.build_filter_lists();
+                }
+            }
+            "filterListUpdate" => {
+                // One list, or every enabled downloaded list; local-file lists are simply re-read.
+                let ids: Vec<String> = self
+                    .prefs
+                    .filter_lists
+                    .iter()
+                    .filter(|l| if id.is_empty() { l.enabled } else { l.id == id })
+                    .filter(|l| !l.url.is_empty())
+                    .map(|l| l.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    self.build_filter_lists();
+                } else {
+                    self.fetch_filter_lists(ids);
+                }
+            }
+            _ => {}
+        }
+        self.save_all();
+        self.push_chrome_state();
+    }
+
     fn sync_filter_context(&self) {
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.shield = Shield::new(
@@ -255,6 +519,11 @@ impl App {
                 self.prefs.paused_shield_hosts.clone(),
                 &self.prefs.custom_filters,
             );
+            ctx.shield.lists = if self.list_engine.is_empty() {
+                None
+            } else {
+                Some(self.list_engine.clone())
+            };
             ctx.sends_gpc = self.prefs.sends_privacy_signal;
         }
         if let Ok(mut img) = self.theme_image_shared.write() {
@@ -1986,6 +2255,14 @@ impl App {
     }
 
     fn handle_escape(&mut self) {
+        // The element picker lives in the page; stop it even when the page lacks keyboard focus.
+        if let Some(aid) = self.active_tab_id() {
+            if let Some(wv) = self.tab_wvs.get(&aid) {
+                let _ = wv.evaluate_script(
+                    "if (window.__officeVeil && window.__officeVeil.isLive()) window.__officeVeil.off();",
+                );
+            }
+        }
         if self.ext_flyout_wv.is_some() {
             self.close_ext_flyout();
             return;
@@ -2213,7 +2490,9 @@ impl App {
                 if let Some(aid) = self.active_tab_id() {
                     if let Some(wv) = self.tab_wvs.get(&aid) {
                         let _ = wv.evaluate_script("window.__officeVeil && window.__officeVeil.on();");
-                        self.show_toast("Click any element to hide it (Up/Down container, Esc done)");
+                        // Focus the page so Esc reaches it right away, not only after a first click.
+                        let _ = wv.focus();
+                        self.show_toast("Click an element to select it, then press Hide element (Esc to stop)");
                     }
                 }
             }
@@ -3346,6 +3625,8 @@ impl App {
                 self.close_overlay();
                 self.handle_shortcut("h", true, false);
             }
+            "filterListToggle" | "filterListAddUrl" | "filterListAddFile" | "filterListRemove"
+            | "filterListUpdate" => self.handle_filter_list_action(action, &msg),
             "copyText" => {
                 if let Some(t) = msg.get("text").and_then(|v| v.as_str()) {
                     copy_to_clipboard(t);
@@ -3923,11 +4204,17 @@ impl App {
                     .arg(store::data_dir())
                     .spawn();
             }
-            "openPath" => {
-                if let Some(p) = msg.get("path").and_then(|v| v.as_str()) {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(format!("/select,{p}"))
-                        .spawn();
+            "openPath" | "openFile" => {
+                // Only paths that belong to a recorded download may be opened from the UI.
+                let p = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if !p.is_empty() && self.downloads.iter().any(|d| d.save_path == p) {
+                    let open_it = action == "openFile";
+                    if !open_download_path(p, open_it) {
+                        self.show_toast("That file is gone - opening the downloads folder");
+                        let _ = std::process::Command::new("explorer")
+                            .arg(&self.prefs.downloads_dir)
+                            .spawn();
+                    }
                 }
             }
             _ => {}
@@ -4727,6 +5014,13 @@ impl App {
             "dirtyInput" => {
                 if let Some(t) = self.session.tabs.iter_mut().find(|t| t.id == tab_id) {
                     t.has_dirty_input = true;
+                }
+            }
+            "veilCopy" => {
+                if let Some(t) = msg.get("text").and_then(|v| v.as_str()) {
+                    if t.len() <= 4000 {
+                        copy_to_clipboard(t);
+                    }
                 }
             }
             "veilHide" => {
@@ -5577,6 +5871,24 @@ impl App {
     }
 }
 
+/// Opens a downloaded file (`open == true`) or reveals it selected in its folder.
+/// Returns false when the file no longer exists. Paths are passed pre-quoted as one raw
+/// argument, which is the form Explorer needs for names with spaces or commas.
+fn open_download_path(path: &str, open: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    let norm = path.replace('/', "\\");
+    if !Path::new(&norm).exists() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if open {
+        cmd.raw_arg(format!("\"{norm}\""));
+    } else {
+        cmd.raw_arg(format!("/select,\"{norm}\""));
+    }
+    cmd.spawn().is_ok()
+}
+
 fn copy_to_clipboard(text: &str) {
     let encoded = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     let _ = std::process::Command::new("powershell")
@@ -5820,6 +6132,7 @@ pub fn run(initial_url: Option<String>) {
         ext_flyout_kind: None,
         ext_flyout_anchor: (0.0, 0.0, 0.0, 0.0),
         ext_flyout_size: (0.0, 0.0),
+        list_engine: Arc::new(crate::filterlist::ListEngine::new()),
         closed_tabs: Vec::new(),
         recent_tab_ids: Vec::new(),
         overlay_mode: None,
@@ -5869,6 +6182,11 @@ pub fn run(initial_url: Option<String>) {
     };
 
     app.rebuild_ext_ui();
+    for l in &mut app.prefs.filter_lists {
+        l.busy = false;
+    }
+    app.build_filter_lists();
+    app.refresh_stale_filter_lists();
     app.layout_webviews();
 
     event_loop.run(move |event, _, control_flow| {
@@ -5895,6 +6213,8 @@ pub fn run(initial_url: Option<String>) {
                     }
                 }
                 EngineEvent::ExtFlyoutIpc { raw } => app.handle_ext_flyout_ipc(&raw),
+                EngineEvent::FilterListsFetched { done } => app.on_filter_lists_fetched(done),
+                EngineEvent::FilterListsBuilt { engine, counts } => app.on_filter_lists_built(engine, counts),
                 EngineEvent::PageMessage { raw } => app.handle_page_message(&raw),
                 EngineEvent::Accelerator { vk, ctrl, shift, alt } => {
                     app.handle_vk_accelerator(vk, ctrl, shift, alt);
@@ -6110,6 +6430,7 @@ pub fn run(initial_url: Option<String>) {
                         app.translate_active_page();
                     }
                     if !started {
+                        app.refresh_shield_css(&tab_id);
                         if let Some(fav) = app.tab_wvs.get(&tab_id).and_then(query_webview_favicon) {
                             if let Some(t) = app.session.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 t.favicon_data = Some(fav);

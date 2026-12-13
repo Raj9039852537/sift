@@ -379,58 +379,93 @@ if (!window.__officePrint) (function() {
 const CURTAIN_PICKER_JS: &str = r#"
 (function() {
   if (window.__officeVeil) return;
-  var frame = null, tag = null, banner = null, info = null, infoEl = null, infoAll = false, target = null, live = false, under = null, trail = [], all = false;
+  var frame = null, tag = null, selFrame = null, host = null, ui = null;
+  var target = null, picked = null, pickedSel = null, pickedAll = false;
+  var live = false, under = null, trail = [], all = false, atTop = false;
+
+  function mk(t, css, txt) {
+    var n = document.createElement(t);
+    if (css) n.style.cssText = css;
+    if (txt != null) n.textContent = txt;
+    return n;
+  }
+  function boxCss(color, fill) {
+    return 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid ' + color + ';background:' + fill + ';border-radius:4px;display:none';
+  }
+  function btn(text, primary) {
+    var b = mk('button', 'cursor:pointer;border:0;border-radius:7px;padding:5px 11px;font:600 12px "Segoe UI",sans-serif;color:' + (primary ? '#fff' : '#f2f2f2') + ';background:' + (primary ? '#d93025' : '#333') + ';', text);
+    b.type = 'button';
+    return b;
+  }
+  function field(label, readonly) {
+    var row = mk('div', 'display:flex;align-items:center;gap:6px');
+    row.appendChild(mk('span', 'width:44px;flex:none;color:#9a9a9a;font-size:11px', label));
+    var inp = mk('input', 'flex:1;min-width:0;background:#262626;color:#f2f2f2;border:1px solid #3a3a3a;border-radius:6px;padding:5px 8px;font:11.5px ui-monospace,Consolas,monospace;outline:none');
+    inp.type = 'text'; inp.spellcheck = false; inp.readOnly = !!readonly;
+    row.appendChild(inp);
+    var cp = btn('Copy', false);
+    row.appendChild(cp);
+    return { row: row, input: inp, copy: cp };
+  }
+
   function chrome() {
-    if (frame) return frame;
-    frame = document.createElement('div');
-    frame.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid rgba(23,23,23,.9);background:rgba(23,23,23,.08);border-radius:4px;transition:all .06s ease-out;display:none';
-    tag = document.createElement('div');
-    tag.style.cssText = 'position:absolute;font:500 11px "Segoe UI",sans-serif;color:#fff;background:#171717;padding:2px 7px;border-radius:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+    if (frame) return;
+    frame = mk('div', boxCss('rgba(23,23,23,.9)', 'rgba(23,23,23,.08)') + ';transition:all .06s ease-out');
+    tag = mk('div', 'position:absolute;font:500 11px "Segoe UI",sans-serif;color:#fff;background:#171717;padding:2px 7px;border-radius:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis');
     frame.appendChild(tag);
+    selFrame = mk('div', boxCss('#e8710a', 'rgba(232,113,10,.16)'));
     document.documentElement.appendChild(frame);
-    banner = document.createElement('div');
-    banner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#171717;color:#fff;font:500 12px/1 "Segoe UI",sans-serif;padding:7px 14px;border-radius:999px;box-shadow:0 4px 16px rgba(0,0,0,.22);pointer-events:none;display:none';
-    banner.textContent = 'Click anything to hide · Alt+Click hides all similar · Up/Down for container · Esc to stop';
-    document.documentElement.appendChild(banner);
-    info = document.createElement('div');
-    info.style.cssText = 'position:fixed;top:46px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(92vw,800px);background:rgba(23,23,23,.94);color:#e8e8e8;font:11px/1.45 ui-monospace,Consolas,monospace;padding:6px 11px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.22);pointer-events:none;display:none;white-space:pre-wrap;word-break:break-all';
-    document.documentElement.appendChild(info);
-    return frame;
+    document.documentElement.appendChild(selFrame);
+
+    host = mk('div', 'all:initial;position:fixed;z-index:2147483647;left:50%;transform:translateX(-50%);bottom:16px');
+    var root = host.attachShadow({ mode: 'closed' });
+    var box = mk('div', 'box-sizing:border-box;width:min(680px,94vw);background:#171717;color:#f2f2f2;font:12px/1.4 "Segoe UI",sans-serif;border-radius:12px;box-shadow:0 8px 32px rgba(0,0,0,.38);padding:10px 12px;display:flex;flex-direction:column;gap:7px');
+    ['keydown', 'keyup', 'keypress'].forEach(function(k) { box.addEventListener(k, function(e) { e.stopPropagation(); }); });
+
+    var head = mk('div', 'display:flex;align-items:center;gap:8px');
+    var title = mk('span', 'font-weight:600;font-size:13px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis', 'Hide element');
+    var bMove = btn('Move', false);
+    var bClose = btn('Done (Esc)', false);
+    head.appendChild(title); head.appendChild(bMove); head.appendChild(bClose);
+
+    var fCss = field('CSS', false), fXp = field('XPath', true);
+    var status = mk('div', 'color:#b8b8b8;font-size:11.5px;min-height:16px');
+    var acts = mk('div', 'display:flex;gap:6px;align-items:center;flex-wrap:wrap');
+    var bUp = btn('Parent', false), bDown = btn('Child', false), bClear = btn('Clear', false), bHide = btn('Hide element', true);
+    var spacer = mk('div', 'flex:1');
+    acts.appendChild(bUp); acts.appendChild(bDown); acts.appendChild(bClear); acts.appendChild(spacer); acts.appendChild(bHide);
+
+    box.appendChild(head); box.appendChild(fCss.row); box.appendChild(fXp.row); box.appendChild(status); box.appendChild(acts);
+    root.appendChild(box);
+    document.documentElement.appendChild(host);
+
+    ui = { title: title, css: fCss.input, xp: fXp.input, status: status, up: bUp, down: bDown, clear: bClear, hide: bHide };
+    bClose.addEventListener('click', function() { off(); });
+    bMove.addEventListener('click', function() {
+      atTop = !atTop;
+      host.style.bottom = atTop ? 'auto' : '16px';
+      host.style.top = atTop ? '16px' : 'auto';
+    });
+    fCss.copy.addEventListener('click', function() { copyText(ui.css.value, fCss.copy); });
+    fXp.copy.addEventListener('click', function() { copyText(ui.xp.value, fXp.copy); });
+    bUp.addEventListener('click', function() { climb(true); });
+    bDown.addEventListener('click', function() { climb(false); });
+    bClear.addEventListener('click', function() { clearPick(); });
+    bHide.addEventListener('click', function() { hidePicked(); });
+    fCss.input.addEventListener('input', function() { check(); });
+    fCss.input.addEventListener('keydown', function(e) { if (e.key === 'Enter') { e.preventDefault(); check(); if (!ui.hide.disabled) hidePicked(); } });
+    refresh();
   }
-  function xpathFor(el) {
-    if (el.id && steadyId(el.id)) {
-      var q = '//*[@id="' + el.id + '"]';
-      try {
-        if (document.evaluate('count(' + q + ')', document, null, XPathResult.NUMBER_TYPE, null).numberValue === 1) return q;
-      } catch (e) {}
-    }
-    var parts = [];
-    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
-      var tn = n.tagName.toLowerCase(), html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
-      var same = n.parentElement ? Array.prototype.filter.call(n.parentElement.children, function(c) { return c.tagName === n.tagName; }) : [n];
-      var seg = html ? tn : "*[name()='" + tn + "']";
-      if (same.length > 1) seg += '[' + (same.indexOf(n) + 1) + ']';
-      parts.unshift(seg);
-      if (n === document.documentElement) break;
-    }
-    return '/' + parts.join('/');
+
+  function copyText(text, b) {
+    if (!text) return;
+    post({ type: 'veilCopy', text: text });
+    var was = b.textContent;
+    b.textContent = 'Copied';
+    setTimeout(function() { b.textContent = 'Copy'; }, 1200);
   }
-  function showInfo(el) {
-    if (!info) return;
-    if (infoEl === el && infoAll === all && info.style.display === 'block') return;
-    infoEl = el; infoAll = all;
-    var txt;
-    if (all) {
-      var pat = pattern(el);
-      txt = 'CSS    ' + (pat || '(no stable class to match similar elements)');
-    } else {
-      var sel = selectorFor(el);
-      txt = 'CSS    ' + (sel ? sel.s : '(no unique selector)') + '\nXPath  ' + xpathFor(el);
-    }
-    info.textContent = txt;
-    info.style.display = 'block';
-  }
-  function clip(t, n) { return t.length > n ? t.slice(0, n) + '…' : t; }
+
+  function clip(t, n) { return t.length > n ? t.slice(0, n) + '...' : t; }
   function name(el) {
     var s = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'));
     if (s && s.trim()) return clip(s.trim(), 40);
@@ -478,65 +513,174 @@ const CURTAIN_PICKER_JS: &str = r#"
     var full = path(el, false);
     return only(full, el) ? { s: full, p: p } : null;
   }
-  function place(el) {
-    var box = chrome(), r = el.getBoundingClientRect();
+  function xpathFor(el) {
+    if (el.id && steadyId(el.id)) {
+      var q = '//*[@id="' + el.id + '"]';
+      try {
+        if (document.evaluate('count(' + q + ')', document, null, XPathResult.NUMBER_TYPE, null).numberValue === 1) return q;
+      } catch (e) {}
+    }
+    var parts = [];
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      var tn = n.tagName.toLowerCase(), html = n.namespaceURI === 'http://www.w3.org/1999/xhtml';
+      var same = n.parentElement ? Array.prototype.filter.call(n.parentElement.children, function(c) { return c.tagName === n.tagName; }) : [n];
+      var seg = html ? tn : "*[name()='" + tn + "']";
+      if (same.length > 1) seg += '[' + (same.indexOf(n) + 1) + ']';
+      parts.unshift(seg);
+      if (n === document.documentElement) break;
+    }
+    return '/' + parts.join('/');
+  }
+
+  function putBox(box, el) {
+    var r = el.getBoundingClientRect();
     box.style.display = 'block';
     box.style.left = r.left + 'px'; box.style.top = r.top + 'px';
     box.style.width = r.width + 'px'; box.style.height = r.height + 'px';
+    return r;
+  }
+  function place(el) {
+    var r = putBox(frame, el);
     var n = all && pattern(el) ? document.querySelectorAll(pattern(el)).length : 0;
-    tag.textContent = name(el) + (all ? (n > 1 ? ' · all ' + n + ' like it' : '') : '');
-    showInfo(el);
+    tag.textContent = name(el) + (all ? (n > 1 ? ' - all ' + n + ' like it' : '') : '');
     tag.style.top = r.top >= 26 ? '-21px' : '3px';
     tag.style.left = Math.max(2, -r.left + 4) + 'px';
   }
+
+  // Keeps the panel in step with the hovered or selected element.
+  function refresh() {
+    if (!ui) return;
+    var el = picked || target;
+    var busy = !!picked;
+    ui.up.disabled = ui.down.disabled = ui.clear.disabled = !busy;
+    ui.css.readOnly = !busy;
+    ui.css.style.opacity = busy ? '1' : '.65';
+    ui.xp.style.opacity = busy ? '1' : '.65';
+    if (!el) {
+      ui.title.textContent = 'Hide element';
+      ui.css.value = ''; ui.xp.value = '';
+      ui.status.textContent = 'Move over the page and click an element to select it.';
+      ui.hide.disabled = true;
+      return;
+    }
+    ui.title.textContent = (busy ? 'Selected: ' : 'Under cursor: ') + name(el);
+    ui.xp.value = xpathFor(el);
+    if (busy) {
+      ui.css.value = pickedSel ? pickedSel.s : '';
+      check();
+    } else {
+      var sel = all ? { s: pattern(el) } : selectorFor(el);
+      ui.css.value = sel && sel.s ? sel.s : '(no unique selector - click to select, then edit)';
+      ui.status.textContent = 'Click to select. Alt+Click selects all similar. Esc to stop.';
+      ui.hide.disabled = true;
+    }
+  }
+  function check() {
+    var v = ui.css.value.trim(), n = 0, ok = false;
+    if (v) { try { n = document.querySelectorAll(v).length; ok = true; } catch (e) {} }
+    ui.status.textContent = !v ? 'No unique selector for this element - type one or use Parent.'
+      : !ok ? 'Not a valid CSS selector.'
+      : n === 0 ? 'Matches nothing on this page.'
+      : n === 1 ? 'Matches 1 element. Press Hide element to hide it.'
+      : 'Matches ' + n + ' elements - all of them will be hidden.';
+    ui.hide.disabled = !(ok && n > 0);
+  }
+
+  function setPicked(el, wantAll) {
+    picked = el; pickedAll = !!wantAll;
+    pickedSel = wantAll ? { s: pattern(el) } : selectorFor(el);
+    if (!pickedSel) pickedSel = { s: '' };
+    putBox(selFrame, el);
+    refresh();
+  }
+  function clearPick() {
+    picked = null; pickedSel = null; pickedAll = false; trail = [];
+    if (selFrame) selFrame.style.display = 'none';
+    refresh();
+  }
+  function climb(up) {
+    var base = picked || target;
+    if (!base) return;
+    if (up) {
+      var p = base.parentElement;
+      if (!p || p === document.body || p === document.documentElement) return;
+      trail.push(base); base = p;
+    } else {
+      if (!trail.length) return;
+      base = trail.pop();
+    }
+    if (picked) setPicked(base, pickedAll);
+    else { target = base; place(base); refresh(); }
+  }
+  function hidePicked() {
+    if (!picked || !ui) return;
+    var v = ui.css.value.trim();
+    if (!v) return;
+    var computed = !!pickedSel && pickedSel.s === v;
+    var xp = '';
+    try { var q = document.querySelectorAll(v); if (q.length === 1) xp = xpathFor(q[0]); } catch (e) { return; }
+    var label = pickedAll ? 'All like "' + name(picked) + '"' : (computed ? name(picked) : 'Custom: ' + clip(v, 30));
+    post({ type: 'veilHide', selector: v, print: computed && !pickedAll && pickedSel.p ? pickedSel.p : '', label: label, xpath: xp });
+    clearPick();
+    target = null; under = null;
+    if (frame) frame.style.display = 'none';
+    refresh();
+  }
+
+  function inPanel(e) {
+    var p = e.composedPath ? e.composedPath() : [];
+    return !!host && p.indexOf(host) >= 0;
+  }
   function onMove(e) {
-    if (!live) return;
+    if (!live || inPanel(e)) return;
     all = e.altKey;
     var el = document.elementFromPoint(e.clientX, e.clientY);
-    if (!el || el === frame || el === banner || el === document.documentElement || el === document.body) return;
-    if (el === under && target) return place(target);
+    if (!el || el === frame || el === selFrame || el === host || el === document.documentElement || el === document.body) return;
+    if (el === under && target) { place(target); return; }
     under = el; trail = []; target = el; place(el);
+    if (!picked) refresh();
   }
   function onKey(e) {
-    if (live && e.key === 'Alt') { all = e.type === 'keydown'; if (target) place(target); return; }
-    if (!live || !target || e.type !== 'keydown') return;
-    if (e.key === 'ArrowUp' && target.parentElement && target.parentElement !== document.body) {
-      e.preventDefault(); e.stopPropagation(); trail.push(target); target = target.parentElement; place(target);
-    } else if (e.key === 'ArrowDown' && trail.length) {
-      e.preventDefault(); e.stopPropagation(); target = trail.pop(); place(target);
-    }
-  }
-  function swallow(e) { if (live) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); } }
-  function onPress(e) {
     if (!live) return;
+    if (e.type === 'keydown' && e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      off();
+      return;
+    }
+    if (inPanel(e)) return;
+    if (e.key === 'Alt') { all = e.type === 'keydown'; if (target) place(target); return; }
+    if (e.type !== 'keydown') return;
+    if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); climb(true); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); climb(false); }
+    else if (e.key === 'Enter' && picked && ui && !ui.hide.disabled) { e.preventDefault(); e.stopPropagation(); hidePicked(); }
+  }
+  function swallow(e) {
+    if (!live || inPanel(e)) return;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+  }
+  function onPress(e) {
+    if (!live || inPanel(e)) return;
     swallow(e);
     var el = target || document.elementFromPoint(e.clientX, e.clientY);
-    if (!el || el === frame || el === banner || el === document.documentElement || el === document.body) return;
-    if (e.altKey) {
-      var pat = pattern(el);
-      if (pat && document.querySelectorAll(pat).length > 1) {
-        post({ type: 'veilHide', selector: pat, label: 'All like "' + name(el) + '"' });
-      }
-    } else {
-      var sel = selectorFor(el);
-      if (sel) post({ type: 'veilHide', selector: sel.s, print: sel.p || '', label: name(el), xpath: xpathFor(el) });
-    }
-    target = null; under = null; trail = [];
-    if (frame) frame.style.display = 'none';
-    if (info) info.style.display = 'none';
+    if (!el || el === frame || el === selFrame || el === host || el === document.documentElement || el === document.body) return;
+    setPicked(el, e.altKey && !!pattern(el));
   }
+  function onShift() { if (live && picked) putBox(selFrame, picked); }
+
+  var EVS = ['pointerdown','mousedown','pointerup','mouseup','click','contextmenu'];
   function off() {
     if (!live) return;
-    live = false; target = null; under = null; trail = [];
-    if (frame) frame.style.display = 'none';
-    if (banner) banner.style.display = 'none';
-    if (info) info.style.display = 'none';
+    live = false; target = null; under = null; trail = []; picked = null; pickedSel = null;
+    [frame, selFrame, host].forEach(function(n) { if (n && n.parentNode) n.parentNode.removeChild(n); });
+    frame = selFrame = host = tag = ui = null;
     document.documentElement.style.cursor = '';
     document.removeEventListener('mousemove', onMove, true);
     document.removeEventListener('pointermove', onMove, true);
     document.removeEventListener('keydown', onKey, true);
     document.removeEventListener('keyup', onKey, true);
-    ['pointerdown','mousedown','pointerup','mouseup','click','contextmenu'].forEach(function(k) {
+    window.removeEventListener('scroll', onShift, true);
+    window.removeEventListener('resize', onShift, true);
+    EVS.forEach(function(k) {
       document.removeEventListener(k, k === 'pointerdown' ? onPress : swallow, true);
     });
     post({ type: 'veilOff' });
@@ -546,13 +690,14 @@ const CURTAIN_PICKER_JS: &str = r#"
     on: function() {
       if (live) return;
       live = true; chrome();
-      if (banner) banner.style.display = 'block';
       document.documentElement.style.cursor = 'crosshair';
       document.addEventListener('mousemove', onMove, true);
       document.addEventListener('pointermove', onMove, true);
       document.addEventListener('keydown', onKey, true);
       document.addEventListener('keyup', onKey, true);
-      ['pointerdown','mousedown','pointerup','mouseup','click','contextmenu'].forEach(function(k) {
+      window.addEventListener('scroll', onShift, true);
+      window.addEventListener('resize', onShift, true);
+      EVS.forEach(function(k) {
         document.addEventListener(k, k === 'pointerdown' ? onPress : swallow, true);
       });
     },

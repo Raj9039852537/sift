@@ -1,5 +1,7 @@
 use regex::Regex;
+use crate::filterlist::ListEngine;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Ad and tracker blocker ("Shield"), ported directly from Search's Shield.swift,
 /// YouTubeAds.swift, SoundCloudAds.swift, and FilterRules.swift.
@@ -13,6 +15,8 @@ pub struct Shield {
     pub custom_url_regexes: Vec<Regex>,
     pub custom_exceptions: Vec<Regex>,
     pub custom_css: Vec<CosmeticRule>,
+    /// Subscribed filter lists (EasyList etc.), built off-thread.
+    pub lists: Option<Arc<ListEngine>>,
     unwanted_hosts: HashSet<&'static str>,
     yt_ad_paths: Vec<&'static str>,
 }
@@ -125,6 +129,7 @@ impl Shield {
             custom_url_regexes: Vec::new(),
             custom_exceptions: Vec::new(),
             custom_css: Vec::new(),
+            lists: None,
             unwanted_hosts: Self::UNWANTED_DOMAINS.iter().copied().collect(),
             yt_ad_paths: Self::YT_AD_PATHS.to_vec(),
         };
@@ -271,7 +276,17 @@ impl Shield {
         if self.matches_custom_host(&req_host) {
             return true;
         }
-        self.custom_url_regexes.iter().any(|re| re.is_match(request_url))
+        if self.custom_url_regexes.iter().any(|re| re.is_match(request_url)) {
+            return true;
+        }
+        // Subscribed lists. Never applied to the page's own address, so a list cannot block
+        // the page you are navigating to.
+        match &self.lists {
+            Some(l) if !page_url.is_empty() && request_url != page_url => {
+                l.blocks(request_url, &req_host, page_host.as_deref(), is_third_party)
+            }
+            _ => false,
+        }
     }
 
     fn matches_unwanted_host(&self, host: &str) -> bool {
@@ -365,13 +380,22 @@ impl Shield {
             }
         }
 
+        let extra = match (&self.lists, page_host) {
+            (Some(l), Some(h)) => l.cosmetic_for(&normalize_host(h)),
+            _ => String::new(),
+        };
         if selectors.is_empty() {
-            return String::new();
+            return extra;
         }
-        format!(
+        let base = format!(
             ":is({}) {{ display: none !important; }}",
             selectors.join(", ")
-        )
+        );
+        if extra.is_empty() {
+            base
+        } else {
+            format!("{base}\n{extra}")
+        }
     }
 }
 

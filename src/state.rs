@@ -144,8 +144,9 @@ impl Tab {
             private,
             muted: false,
             playing_audio: false,
-            loading: !url.is_empty(),
-            progress: 0.0,
+            // sift:// pages are drawn by the browser UI itself, so nothing ever finishes loading them.
+            loading: !url.is_empty() && !url.starts_with("sift://"),
+            progress: if url.starts_with("sift://") { 1.0 } else { 0.0 },
             sleeping: false,
             awake_pinned: false,
             has_dirty_input: false,

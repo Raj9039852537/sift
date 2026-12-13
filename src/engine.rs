@@ -97,6 +97,10 @@ pub enum EngineEvent {
     DownloadFinished { url: String, path: Option<String>, success: bool },
     PageMessage { raw: String },
     ChromeIpc { raw: String },
+    /// Filter-list downloads finished: (list id, error text; empty = ok).
+    FilterListsFetched { done: Vec<(String, String)> },
+    /// Filter-list engine rebuilt off-thread, with each list's accepted rule count.
+    FilterListsBuilt { engine: std::sync::Arc<crate::filterlist::ListEngine>, counts: Vec<(String, usize)> },
     /// Message from the extension flyout menu (a child webview opened from the toolbar).
     ExtFlyoutIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },

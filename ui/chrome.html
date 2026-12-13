@@ -3292,7 +3292,7 @@ function renderOverlay() {
                   ${r.xpath ? `<button class="pill-btn" data-t="${esc(r.xpath)}" onclick="post({action:'copyText',text:this.dataset.t})">Copy XPath</button>` : ''}
                 </div>
               </div>
-              <button class="pill-btn" onclick="post({action:'restoreHidden',selector:'${esc(r.selector)}'})">Restore</button>
+              <button class="pill-btn" data-t="${esc(r.selector)}" onclick="post({action:'restoreHidden',selector:this.dataset.t})">Restore</button>
             </div>`).join('') : `<div style="padding:24px;text-align:center;color:var(--muted)">Nothing hidden on this site yet. Press Ctrl+Shift+H to pick any element to hide.</div>`}
         </div>
       </div>`;
@@ -3797,12 +3797,13 @@ function renderPanelListHtml(kind, data) {
     </div>
     <div class="ws-scroll">
       ${dls.length ? dls.map(d => `
-        <div class="list-item" onclick="post({action:'openPath',path:'${esc(d.save_path)}'})">
+        <div class="list-item" data-path="${esc(d.save_path)}" title="Open file" onclick="post({action:'openFile',path:this.dataset.path})">
           <span class="sug-glyph">${ico('download', 12)}</span>
           <div style="flex:1;min-width:0">
             <div style="font-size:13px;font-weight:500">${esc(d.filename)}</div>
-            <div style="font-size:11.5px;color:var(--muted)">${esc(d.state)} · ${esc(d.save_path)}</div>
+            <div style="font-size:11.5px;color:var(--muted);word-break:break-all">${esc(d.state)} - ${esc(d.save_path)}</div>
           </div>
+          <button class="pill-btn" data-path="${esc(d.save_path)}" onclick="event.stopPropagation();post({action:'openPath',path:this.dataset.path})">Show in folder</button>
         </div>`).join('') : `<div style="padding:36px;text-align:center;color:var(--muted)">No downloads yet</div>`}
     </div>`;
 }
@@ -3832,6 +3833,46 @@ const SETTINGS_BLOCKS = [
 ];
 
 function togglePref(key, val) { post({ action: 'setPref', key, value: val }); }
+
+function addFilterListUrl() {
+  const el = document.getElementById('fl-url');
+  const v = el ? el.value.trim() : '';
+  if (v) post({ action: 'filterListAddUrl', url: v });
+}
+
+function filterListStatus(l) {
+  if (l.busy) return '<span style="color:var(--muted)">Updating...</span>';
+  if (l.error) return `<span style="color:#d93025">${esc(l.error)}</span>`;
+  if (!l.enabled) return '<span style="color:var(--muted)">Off</span>';
+  const when = l.updated ? ' - updated ' + new Date(l.updated * 1000).toLocaleDateString() : '';
+  return `<span style="color:var(--muted)">${Number(l.rules || 0).toLocaleString()} rules${when}</span>`;
+}
+
+function filterListsHtml(p) {
+  const rows = (p.filter_lists || []).map(l => `
+    <div style="display:flex;align-items:flex-start;gap:10px;padding:8px 0;border-top:1px solid var(--hairline)">
+      <input type="checkbox" data-id="${esc(l.id)}" ${l.enabled ? 'checked' : ''} style="margin-top:3px"
+        onchange="post({action:'filterListToggle',id:this.dataset.id,enabled:this.checked})">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px;font-weight:500">${esc(l.name)}${l.builtin ? '' : ' <span style="font-size:10.5px;color:var(--muted);font-weight:400">(custom)</span>'}</div>
+        <div style="font-size:11px;color:var(--muted);word-break:break-all">${esc(l.url || l.file)}</div>
+        <div style="font-size:11.5px;margin-top:2px">${filterListStatus(l)}</div>
+      </div>
+      ${l.builtin ? '' : `<button class="pill-btn" data-id="${esc(l.id)}" onclick="post({action:'filterListRemove',id:this.dataset.id})">Remove</button>`}
+    </div>`).join('');
+  return `<div class="s-row"><div class="s-row-main">
+    <div class="s-row-title">Filter lists</div>
+    <div class="s-row-detail">Optional ad and tracker lists in EasyList format, applied on top of Sift's built-in rules. Downloaded lists refresh every few days. Rules that need a request type (script, image, ...) or scripting are skipped.</div>
+    <div style="margin-top:8px">${rows}</div>
+    <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+      <input id="fl-url" class="s-input" style="flex:1;min-width:200px" placeholder="https://example.com/my-list.txt"
+        onkeydown="if(event.key==='Enter')addFilterListUrl()">
+      <button class="pill-btn" onclick="addFilterListUrl()">Add address</button>
+      <button class="pill-btn" onclick="post({action:'filterListAddFile'})">Add file...</button>
+      <button class="pill-btn" onclick="post({action:'filterListUpdate',id:''})">Update now</button>
+    </div>
+  </div></div>`;
+}
 
 function refreshSettingsView() {
   if (document.getElementById('internal-page').classList.contains('shown') && STATE) {
@@ -4466,6 +4507,8 @@ function renderSettingsHtml(data, inTab) {
               rowToggle('gpc', 'Send Global Privacy Control signal', 'Signals websites to respect your privacy preferences', 'sends_privacy_signal', p.sends_privacy_signal)),
             sItem('Upgrade domains to HTTPS first', 'Connects over encrypted HTTPS automatically when available', 'https first secure upgrade',
               rowToggle('https_first', 'Upgrade domains to HTTPS first', 'Upgrades typed website addresses automatically', 'tries_https_first', p.tries_https_first)),
+            sItem('Filter lists', 'Subscribe to EasyList, EasyPrivacy, uBlock and AdGuard lists, or add your own list by address or file', 'filter lists easylist easyprivacy ublock adguard subscribe custom list adblock',
+              filterListsHtml(p)),
             sItem('Custom filter rules', 'Block or allow specific domains and page clutter with custom rules', 'custom adblock filter rules domains',
               `<div class="s-row"><div class="s-row-main">
                 <div class="s-row-title">Custom filter rules</div>

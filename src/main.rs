@@ -3,6 +3,7 @@
 mod app;
 mod crx;
 mod engine;
+mod filterlist;
 mod prefs;
 mod scripts;
 mod shield;
