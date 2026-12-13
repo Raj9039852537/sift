@@ -1,6 +1,6 @@
 [package]
 name = "sift"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Sift — A small, fast, quiet web browser for Windows"
 license = "MIT"
